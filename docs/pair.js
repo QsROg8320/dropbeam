@@ -17,10 +17,13 @@ export async function pair(endpoint,pin,invite){
   let room,state,own,other,closed=false
   async function request(op,data){
     if(Date.now()>deadline||closed)throw Error('expired')
-    const r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',signal:AbortSignal.timeout(9000)})
+    const r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',
+      keepalive:op==='cancel',signal:AbortSignal.timeout(9000)})
     if(r.status===409&&op==='create')return null
     if(!r.ok)throw Error('pair')
-    return r.json()
+    const result=await r.json()
+    if(op==='readAnswer'&&result.data)closed=true
+    return result
   }
   async function wait(op){
     for(;;){

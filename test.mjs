@@ -12,6 +12,28 @@ try{
     worker=await unstable_dev('worker.js',{env:'local',port:8790,local:true})
   }
   browser=await chromium.launch({channel:'chrome'})
+  if(!process.env.SITE){
+    const sender=await browser.newPage()
+    await sender.goto(url)
+    await sender.evaluate(()=>{
+      const send=window.fetch
+      window.fetch=(input,init)=>{
+        if(init?.body && JSON.parse(init.body).op==='cancel')window.cancelSurvives=!!init.keepalive
+        return send(input,init)
+      }
+    })
+    await sender.setInputFiles('#pick',{name:'cancel.bin',mimeType:'application/octet-stream',buffer:randomBytes(8)})
+    await sender.waitForSelector('#link')
+    const room=(await sender.inputValue('#link')).split('#')[1].slice(0,2)
+    const cancelled=sender.waitForResponse(r=>r.request().postDataJSON()?.op==='cancel',{timeout:6000})
+    await sender.evaluate(()=>window.dispatchEvent(new Event('pagehide')))
+    assert.equal((await cancelled).status(),200)
+    assert.equal(await sender.evaluate(()=>window.cancelSurvives),true,'Cancel request must survive page unload')
+    const probe=await sender.evaluate(async room=>(await fetch('http://127.0.0.1:8790/',{method:'POST',body:JSON.stringify({room,op:'share',auth:crypto.randomUUID()})})).status,room)
+    assert.equal(probe,410)
+    await sender.close()
+    console.log('Cancel cleanup OK')
+  }
   for(const mode of process.env.SITE?['pin','scan','race']:['pin','race','reject','scan','wrong','blocked','empty','invalid']){
     const a=await browser.newPage()
     let b=await browser.newPage()
