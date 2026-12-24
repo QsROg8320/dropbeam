@@ -1,6 +1,9 @@
 const $ = id => document.getElementById(id)
 const base = location.origin + location.pathname
-const token = location.hash.slice(1)
+const fragment=location.hash.slice(1)
+const manualInvite=fragment.startsWith('m.')
+const token=manualInvite?fragment.split('.')[1]:fragment
+let pc,manual=false
 const receiving = !!token
 const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
 // Set only to a trusted WSS endpoint operated by your organization.
@@ -17,6 +20,8 @@ const show = (name,size) => {
 }
 $('reset').href=base
 function hideInvite(){
+  $('manual').hidden=$('exchange').hidden=$('answer').hidden=true
+  $('answer').value=$('reply').value=''
   $('qr').hidden=$('link').hidden=true
   $('qr').replaceChildren()
   $('link').value=''
@@ -24,6 +29,7 @@ function hideInvite(){
 function stop(message){
   if(done)return
   done=true
+  pc?.close()
   hideInvite()
   clearTimeout(timer)
   status(message)
@@ -37,11 +43,12 @@ function watch(ms=60000){
   clearTimeout(timer)
   timer=setTimeout(()=>stop('Время ожидания истекло. Создайте новую ссылку.'),ms)
 }
-function publish(){
+function publish(direct=false){
+  if(manual&&!direct)return
   if(ready||done||receiving)return
   ready=true
   $('link').hidden=false
-  if(typeof qrcode==='function'){
+  if(typeof qrcode==='function'&&$('link').value.length<2200){
     const code=qrcode(0,'M')
     code.addData($('link').value)
     code.make()
@@ -169,6 +176,87 @@ function connect(c){
   c.on('error',fallback)
   c.on('open',()=>channel('WebRTC',b=>c.send(b),f=>c.on('data',f),f=>c.on('close',f)))
 }
+async function manualConnection(){
+  if(active||done||manual)return
+  manual=true
+  ready=false
+  const secret=$('link').value.split('#')[1]
+  hideInvite()
+  $('action').hidden=true
+  peer?.destroy()
+  socket?.close()
+  watch(900000)
+  $('mode').textContent='WebRTC · вручную'
+  status('Подготовка прямого соединения…')
+  pc=new RTCPeerConnection({iceServers:[]})
+  const attach=dc=>{
+    dc.binaryType='arraybuffer'
+    dc.onopen=()=>channel('WebRTC',b=>dc.send(b),f=>dc.onmessage=e=>f(e.data),f=>dc.onclose=f)
+  }
+  pc.onconnectionstatechange=()=>{
+    if(pc.connectionState==='failed')stop('Прямое соединение недоступно. Проверьте, что устройства в одной сети и WebRTC разрешён.')
+  }
+  const auth=(iv,type)=>({name:'AES-GCM',iv,additionalData:enc.encode('manual/'+id+'/'+type)})
+  async function apply(code,type){
+    if(!code||code.length>24000)throw Error()
+    const bytes=Uint8Array.from(atob(code.trim().replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0))
+    const packed=await crypto.subtle.decrypt(auth(bytes.slice(0,12),type),key,bytes.slice(12))
+    const stream=new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))
+    const reader=stream.getReader()
+    let sdp=''
+    for(;;){
+      const chunk=await reader.read()
+      if(chunk.done)break
+      sdp+=dec.decode(chunk.value)
+      if(sdp.length>64000){await reader.cancel();throw Error()}
+    }
+    await pc.setRemoteDescription({type,sdp})
+  }
+  if(receiving){
+    pc.ondatachannel=e=>attach(e.channel)
+    await apply(fragment.split('.')[2],'offer')
+  }else attach(pc.createDataChannel('file'))
+  await pc.setLocalDescription()
+  if(pc.iceGatheringState!=='complete')await new Promise(resolve=>{
+    const timeout=setTimeout(resolve,4000)
+    pc.onicegatheringstatechange=()=>{
+      if(pc.iceGatheringState==='complete'){clearTimeout(timeout);resolve()}
+    }
+  })
+  const {type,sdp}=pc.localDescription
+  if(!sdp.includes('a=candidate:'))return stop('Браузер не предоставил адрес для прямого соединения.')
+  const stream=new Blob([sdp]).stream().pipeThrough(new CompressionStream('gzip'))
+  const iv=crypto.getRandomValues(new Uint8Array(12))
+  const bytes=await crypto.subtle.encrypt(auth(iv,type),key,await new Response(stream).arrayBuffer())
+  const code=btoa(String.fromCharCode(...iv,...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
+  if(receiving){
+    $('intro').textContent='Верните код отправителю в личном чате и оставьте вкладку открытой.'
+    $('name').textContent='Код для отправителя'
+    $('answer').value=code
+    $('answer').hidden=$('action').hidden=$('action').disabled=false
+    $('action').textContent='Скопировать код ответа'
+    $('action').onclick=async()=>{
+      try{await navigator.clipboard.writeText(code);$('action').textContent='Код скопирован ✓'}
+      catch{$('answer').select();status('Скопируйте выделенный код вручную.')}
+    }
+    status('Ждём, когда отправитель введёт код.')
+  }else{
+    $('intro').textContent='Покажите новый QR-код или отправьте длинную ссылку. Получатель пришлёт код ответа. Вставьте его в поле под ссылкой.'
+    $('link').value=base+'#m.'+secret+'.'+code
+    $('action').hidden=false
+    publish(true)
+    $('exchange').hidden=false
+    status('Для устройств в одной сети с разрешённым WebRTC. Ссылка содержит ключ.')
+    $('apply').onclick=async()=>{
+      $('apply').disabled=true
+      try{await apply($('reply').value,'answer');status('Соединяем устройства…');watch()}
+      catch{$('apply').disabled=false;status('Код не подошёл. Скопируйте ответ целиком для этой ссылки.')}
+    }
+  }
+}
+function startManual(){
+  manualConnection().catch(()=>stop('Не удалось создать прямое соединение. Проверьте ссылку и поддержку WebRTC.'))
+}
 async function begin(){
   $('reset').hidden=false
   $('action').disabled=true
@@ -194,10 +282,21 @@ async function begin(){
     if(!receiving)$('link').value=base+'#'+btoa(String.fromCharCode(...seed)).replaceAll('+','-').replaceAll('/','_').slice(0,22)
   }
   key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])
+  if(manualInvite||(!receiving&&$('direct').checked))return startManual()
+  if(!receiving){
+    $('manual').hidden=false
+    $('manual').onclick=startManual
+    if(!relay)setTimeout(()=>{if(!ready)startManual()},6500)
+  }
   if(!receiving)fallback()
   else setTimeout(fallback,8000)
   peer=new Peer(receiving?crypto.randomUUID():id,options)
-  peer.on('error',()=>{if(relay)fallback();else if(!active)stop('Соединение недоступно. Проверьте сеть и вкладку отправителя.')})
+  peer.on('error',()=>{
+    if(manual||active||done)return
+    if(relay)fallback()
+    else if(!receiving)startManual()
+    else stop('PeerJS недоступен. Попросите отправителя нажать «Соединить вручную без PeerJS» и открыть новую ссылку.')
+  })
   peer.on('open',()=>receiving?connect(peer.connect(id,{reliable:true,serialization:'raw'})):publish())
   if(!receiving)peer.on('connection',connect)
 }
@@ -205,6 +304,7 @@ function choose(f){
   if(!f||file||receiving)return
   if(f.size>limit)return status('Файл больше 256 МиБ. Выберите другой.')
   file=f
+  $('offline').hidden=true
   show(f.name,f.size)
   begin().catch(()=>stop('Не удалось начать передачу.'))
 }
@@ -216,6 +316,7 @@ if(receiving){
   $('action').hidden=true
   begin().catch(()=>stop('Не удалось открыть ссылку.'))
 }else{
+  $('offline').hidden=false
   $('action').onclick=()=>$('pick').click()
   $('pick').onchange=e=>choose(e.target.files[0])
   $('zone').ondragover=e=>{e.preventDefault();$('zone').classList.add('over')}

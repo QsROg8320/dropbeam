@@ -8,10 +8,18 @@ if(!process.env.SITE)await import('./server.mjs')
 let browser
 try{
   browser=await chromium.launch({channel:'chrome'})
-  for(const mode of process.env.SITE?['WebRTC']:['WebRTC','Relay','empty','invalid']){
+  for(const mode of process.env.SITE?['blocked','WebRTC']:['blocked','WebRTC','Relay','empty','invalid']){
     const a=await browser.newPage(), b=await browser.newPage()
     for(const page of [a,b]){
       page.setDefaultTimeout(24000)
+      if(mode==='blocked'){
+        if(!process.env.SITE)await page.route('https://dropbeam.test/**',route=>{
+          const name=new URL(route.request().url()).pathname.slice(1)||'index.html'
+          return ['app.js','qr.js','peerjs.min.js','index.html'].includes(name)?route.fulfill({path:'docs/'+name}):route.abort()
+        })
+        await page.routeWebSocket(/peerjs\.com/,socket=>socket.close())
+        await page.route(/peerjs\.com/,route=>route.abort())
+      }
       page.on('pageerror',e=>console.error(e.message))
       page.on('console',m=>{if(m.type()==='error')console.log(m.text().split('#')[0])})
     }
@@ -23,11 +31,11 @@ try{
         original(format,algorithm==='AES-GCM'?new Uint8Array(32):data,algorithm,...args)
     })
     try{
-      await a.goto(url)
+      await a.goto(mode==='blocked'&&!process.env.SITE?'https://dropbeam.test/':url)
       await a.setInputFiles('#pick',{name:'пример.bin',mimeType:'application/octet-stream',buffer:bytes})
-      await a.waitForSelector('#link')
+      await a.waitForSelector('#link',{timeout:mode==='blocked'?14000:24000})
       const link=await a.inputValue('#link')
-      assert.equal(new URL(link).hash.length,23)
+      if(mode!=='blocked')assert.equal(new URL(link).hash.length,23)
       const pixels=await a.locator('#qr img').evaluate(async img=>{
         await img.decode()
         const canvas=document.createElement('canvas')
@@ -39,6 +47,14 @@ try{
       const scan=jsQR(Uint8ClampedArray.from(pixels.data),pixels.w,pixels.w)
       assert.ok(scan?.data===link,'QR does not match link')
       await b.goto(scan.data)
+      if(mode==='blocked'){
+        await b.waitForSelector('#answer')
+        await a.fill('#reply','invalid')
+        await a.click('#apply')
+        await a.getByText('Код не подошёл',{exact:false}).waitFor()
+        await a.fill('#reply',await b.inputValue('#answer'))
+        await a.click('#apply')
+      }
       if(mode==='invalid'){
         await a.getByText('Ошибка проверки',{exact:false}).waitFor()
         assert.equal(await b.isVisible('#save'),false)
