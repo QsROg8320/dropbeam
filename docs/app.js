@@ -10,9 +10,52 @@ const enc = new TextEncoder(), dec = new TextDecoder()
 const limit = 256*1024*1024, block = 12288
 let id,key,file,active,timer,started,done=false,ready=false
 const status = s => $('status').textContent=s
-let phase='MODULE',operation=''
-function stage(next,op=''){phase=next;operation=op}
+let phase='MODULE',operation='',step='START',dcState='none'
+const logStart=performance.now(),lines=[]
+function log(event,detail='',warn=false){
+  if(done)return
+  const elapsed=((performance.now()-logStart)/1000).toFixed(1)
+  const line='[Dropbeam] '+new Date().toISOString()+' +'+elapsed+'s '+(receiving?'receiver':'sender')+' '+event+' '+detail
+  lines.push(line)
+  if(lines.length>100)lines.shift()
+  if(warn)console.warn(line)
+  else console.info(line)
+}
+const states=()=>pc?'ICE='+pc.iceConnectionState+' gathering='+pc.iceGatheringState+' RTC='+pc.connectionState+' data='+dcState:'WebRTC ещё не запущен'
+const waits={
+  START:'Не удалось начать обмен с сервисом подключения.',
+  WAIT_JOIN:'Вход получателя не подтверждён. Проверьте код на втором устройстве.',
+  KEY:'Не завершилось согласование ключа.',
+  GATHER:'Браузер не завершил сбор сетевых адресов.',
+  WAIT_OFFER:'Код принят, но от отправителя не пришли параметры WebRTC.',
+  WAIT_ANSWER:'Получатель вошёл, но его ответ WebRTC не получен. Проверьте журнал получателя.',
+  ICE_CONNECT:'Параметры WebRTC обменяны, но прямой канал не открылся. Проверьте доступность WebRTC в обеих сетях.',
+  HANDSHAKE:'Канал открыт, но проверка защищённого соединения не завершилась.',
+  VERIFY:'Отправитель не подтвердил проверочное число вовремя.',
+  ACCEPT:'Получатель не подтвердил приём файла вовремя.',
+  TRANSFER:'Нет новых блоков или подтверждения приёма в течение минуты.'
+}
+function mark(next,detail=''){
+  if(done||step===next)return
+  step=next
+  log(next,detail)
+}
+function stage(next,op=''){
+  if(done)return
+  phase=next
+  operation=op
+  if(next==='KEY')mark('KEY','Ответ второго устройства получен')
+  if(next==='SIGNAL_NETWORK'||next==='SIGNAL_FORMAT')return
+  log(next,op)
+}
+function timeout(){
+  if(done)return
+  log('TIMEOUT',step+' '+phase+' '+operation+' '+states(),true)
+  stop(waits[step]+' ['+step+']')
+}
 function report(error){
+  if(done)return
+  if(error.message==='expired'||error.http===410&&operation!=='join')return timeout()
   const label=phase+(operation?' · '+operation:'')+(error.http?' · HTTP '+error.http:'')
   const messages={
     MODULE:'Не удалось загрузить модуль подключения. Обновите страницу.',
@@ -29,7 +72,7 @@ function report(error){
   }
   const http={429:'Слишком много подключений. Подождите минуту.',410:'Код не подошёл или истёк. Запросите новый код.',403:operation==='join'?'Код не подошёл или уже занят. Запросите новый код.':'Доступ к сервису подключения отклонён.'}
   const message=error.http?(http[error.http]||'Сервер отклонил запрос. Повторите попытку позже.'):messages[phase]
-  console.warn('Dropbeam',label)
+  log('ERROR',step+' '+label+' '+states(),true)
   stop((message||'Не удалось начать передачу.')+' ['+label+']')
 }
 const show = (name,size) => {
@@ -46,6 +89,9 @@ function hideInvite(){
 }
 function stop(message){
   if(done)return
+  log('END',step+' '+message)
+  $('logText').value=lines.join('\n')
+  $('diagnostics').hidden=false
   done=true
   $('check').hidden=true
   session?.cancel()
@@ -59,11 +105,12 @@ function stop(message){
 }
 function watch(ms=60000){
   clearTimeout(timer)
-  timer=setTimeout(()=>stop("Время ожидания истекло. Создайте новый код."),ms)
+  timer=setTimeout(timeout,ms)
 }
 function publish(){
   if(ready||done||receiving)return
   ready=true
+  mark('WAIT_JOIN','Комната создана, ожидается получатель')
   $('link').hidden=false
   try{
     const code=qrcode(0,'M')
@@ -90,8 +137,10 @@ function progress(n,total){
 }
 function channel(transport,send,onData,onClose){
   if(done||active)return
+  mark('HANDSHAKE','Канал данных открыт')
   let approved=false,checking=false
   function verify(number){
+    mark('VERIFY','Ждём сверки числа')
     hideInvite()
     $('action').hidden=true
     $('verify').textContent=number
@@ -138,6 +187,7 @@ function channel(transport,send,onData,onClose){
         if(!checking)throw Error()
         if(meta.challenge!==challenge||typeof meta.name!=='string'||!Number.isSafeInteger(meta.size)||meta.size<0||meta.size>limit)throw Error()
         select()
+        mark('ACCEPT','Отправитель подтвердил соединение')
         $('check').hidden=true
         $('intro').textContent='Отправитель разрешил передачу. Проверьте имя и размер файла.'
         show(meta.name,meta.size)
@@ -148,6 +198,7 @@ function channel(transport,send,onData,onClose){
         $('action').onclick=()=>{
           $('action').hidden=true
           started=performance.now()
+          mark('TRANSFER','Начат приём')
           watch()
           control({next:0}).catch(fail)
         }
@@ -163,6 +214,7 @@ function channel(transport,send,onData,onClose){
         $('approve').onclick=async()=>{
           if(done||approved||active!==write)return
           approved=true
+          mark('ACCEPT','Ждём согласия получателя')
           $('check').hidden=true
           $('intro').textContent='Соединение подтверждено. Оставьте вкладку открытой.'
           status('Ждём согласия получателя…')
@@ -181,6 +233,7 @@ function channel(transport,send,onData,onClose){
         return stop('Получатель подтвердил приём файла ✓')
       }
       if(ack.next!==offset)throw Error()
+      mark('TRANSFER','Начата отправка')
       started??=performance.now()
       progress(offset,file.size)
       const end=Math.min(offset+block*32,file.size)
@@ -218,12 +271,27 @@ async function connect(pairing){
   watch(40000)
   status("Подключение…")
   pc=new RTCPeerConnection({iceServers:local?[]:[{urls:"stun:stun.l.google.com:19302"}]})
+  pc.oniceconnectionstatechange=()=>log('ICE',states())
+  pc.onicecandidateerror=e=>log('ICE_ERROR','code='+Number(e.errorCode)+' '+states(),true)
+  pc.onicecandidate=e=>{if(e.candidate)log('CANDIDATE',e.candidate.type||'unknown')}
+  pc.onsignalingstatechange=()=>log('SIGNALING',pc.signalingState)
   const attach=dc=>{
     dc.binaryType='arraybuffer'
-    dc.onopen=()=>channel('WebRTC',b=>dc.send(b),f=>dc.onmessage=e=>f(e.data),f=>dc.onclose=f)
+    dcState=dc.readyState
+    dc.onerror=()=>log('CHANNEL_ERROR',states(),true)
+    dc.onopen=()=>{
+      dcState=dc.readyState
+      log('CHANNEL_OPEN',states())
+      channel('WebRTC',b=>dc.send(b),f=>dc.onmessage=e=>f(e.data),f=>dc.onclose=()=>{
+        dcState=dc.readyState
+        log('CHANNEL_CLOSE',states())
+        f()
+      })
+    }
   }
   pc.onconnectionstatechange=()=>{
-    if(pc.connectionState==='failed')stop('Прямое соединение недоступно. Проверьте, что устройства в одной сети и WebRTC разрешён.')
+    log('RTC',states())
+    if(pc.connectionState==='failed')stop('WebRTC не установил прямое соединение или потерял связь. [RTC_FAILED · '+step+']')
   }
   const auth=(iv,type)=>({name:'AES-GCM',iv,additionalData:enc.encode('manual/'+id+'/'+type)})
   async function apply(code,type){
@@ -242,34 +310,44 @@ async function connect(pairing){
     }
     stage('WEBRTC')
     await pc.setRemoteDescription({type,sdp})
+    log('REMOTE',type+' принят')
   }
   if(receiving){
     pc.ondatachannel=e=>attach(e.channel)
+    mark('WAIT_OFFER','Вход подтверждён, ждём предложение')
     await apply(await pairing.wait('readOffer'),'offer')
   }else attach(pc.createDataChannel('file'))
+  mark('GATHER','Сбор адресов WebRTC')
   await pc.setLocalDescription()
   if(pc.iceGatheringState!=='complete')await new Promise(resolve=>{
-    const timeout=setTimeout(resolve,4000)
+    const timeout=setTimeout(()=>{log('ICE_GATHER_LIMIT',states(),true);resolve()},4000)
     pc.onicegatheringstatechange=()=>{
       if(pc.iceGatheringState==='complete'){clearTimeout(timeout);resolve()}
     }
   })
   const {type,sdp}=pc.localDescription
+  log('LOCAL',type+' candidates='+(sdp.match(/^a=candidate:/gm)||[]).length+' '+states())
   if(!sdp.includes('a=candidate:'))return stop('Браузер не предоставил адрес для прямого соединения.')
   const stream=new Blob([sdp]).stream().pipeThrough(new CompressionStream('gzip'))
   const iv=crypto.getRandomValues(new Uint8Array(12))
   const bytes=await crypto.subtle.encrypt(auth(iv,type),key,await new Response(stream).arrayBuffer())
   const code=btoa(String.fromCharCode(...iv,...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
   {
-    if(receiving)await pairing.request('answer',code)
+    if(receiving){
+      await pairing.request('answer',code)
+      if(step==='GATHER')mark('ICE_CONNECT','Ответ отправлен, ждём канал WebRTC')
+    }
     else{
       await pairing.request('offer',code)
+      mark('WAIT_ANSWER','Предложение отправлено, ждём ответ')
       await apply(await pairing.wait('readAnswer'),'answer')
+      if(step==='WAIT_ANSWER')mark('ICE_CONNECT','Ответ получен, ждём канал WebRTC')
     }
     return
   }
  }
 async function begin(){
+  log('START','Версия 5')
   $('reset').hidden=false
   $('action').disabled=true
   status('Подключаемся…')
@@ -277,14 +355,14 @@ async function begin(){
   if(receiving)history.replaceState(null,'',base)
   if(receiving&&!/^[0-9]{2}[2-9A-HJ-NP-Z]{6}$/.test(token))return stop('Неверный код. Попросите новый.')
     try{
-      const {pair}=await import('./pair.js?v=4')
+      const {pair}=await import('./pair.js?v=5')
       session=await pair(endpoint,token,pin=>{
         $('link').value=base+'#'+pin
         $('ticket').hidden=false
         $('pin').textContent=pin.slice(0,2)+'-'+pin.slice(2,6)+'-'+pin.slice(6)
         publish()
         watch(180000)
-      },stage)
+      },stage,log)
       if(done)return session.cancel()
       id=session.room
       key=session.key

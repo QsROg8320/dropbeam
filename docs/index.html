@@ -16,6 +16,7 @@
 #verify{display:block;letter-spacing:.1em;font:700 36px monospace;margin:10px 0}
 #check{background:#f0f7ed;padding:15px;border-radius:16px}
 #deny{background:white;color:#913625;margin-top:8px}
+#diagnostics{margin-top:12px;font-size:14px;text-align:left}summary{cursor:pointer}textarea{width:100%;height:11rem;margin-top:8px;font:12px monospace}
 </style>
 <header><strong><i>↗</i>Dropbeam</strong><small>● &nbsp; AES-256-GCM</small></header>
 <main><article><small>ОБМЕН ФАЙЛАМИ</small><h1 id="title">Из рук<br><em>в руки.</em></h1><p id="intro">Выберите файл и сообщите код получателю. Перед отправкой сверьте число на обоих экранах.</p></article>
@@ -32,6 +33,7 @@
 <div id="check" hidden>Проверочное число<output id="verify"></output><div id="decision" hidden>
 <button id="approve">Числа совпали · разрешить</button><button id="deny">Отклонить</button></div></div>
 <div id="status" role="status">Сквозное шифрование в браузере</div>
+<details id="diagnostics" hidden><summary>Журнал подключения</summary><textarea id="logText" readonly aria-label="Журнал подключения" spellcheck="false"></textarea></details>
 <a id="reset" hidden>Отменить</a></section></main>
 <footer><span id="mode">WebRTC · без регистрации</span><a href="https://github.com/QsROg8320/dropbeam" target="_blank" rel="noreferrer">Код на GitHub ↗</a></footer>
-<script src="qr.js"></script><script type="module" src="app.js?v=4"></script></html>
+<script src="qr.js"></script><script type="module" src="app.js?v=5"></script></html>

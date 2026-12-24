@@ -8,7 +8,7 @@ const randomDigits=n=>{
   }
   return digits
 }
-export async function pair(endpoint,pin,invite,stage){
+export async function pair(endpoint,pin,invite,stage,log){
   const receiver=!!pin
   stage('CRYPTO')
   const auth=crypto.randomUUID()
@@ -35,18 +35,22 @@ export async function pair(endpoint,pin,invite,stage){
       r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',
         keepalive:op==='cancel',signal:controller.signal})
     }finally{clearTimeout(timeout)}
+    if(!r.ok)log('HTTP',op+' '+r.status,true)
     if(r.status===409&&op==='create')return null
     if(!r.ok)throw Object.assign(Error(),{http:r.status})
     if(op!=='cancel')stage('SIGNAL_FORMAT',op)
     const result=await r.json()
     if(!result||(['create','cancel','offer','answer'].includes(op)?result.ok!==true:typeof result.data!=='string'))throw Error()
+    if(result.ok||result.data)log('HTTP',op+' '+r.status+' OK')
     if(op==='readAnswer'&&result.data)closed=true
     return result
   }
   async function wait(op){
+    let polls=0
     for(;;){
       const {data}=await request(op)
       if(data)return data
+      if(++polls===1||polls%10===0)log('POLL',op+' · ожидание, запросов '+polls)
       await new Promise(resolve=>setTimeout(resolve,op==='share'?1500:650))
     }
   }

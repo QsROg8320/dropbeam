@@ -13,6 +13,39 @@ try{
   }
   browser=await chromium.launch({channel:'chrome'})
   if(!process.env.SITE){
+    // A real recipient joins but the answer never reaches the sender.
+    const stuck=await browser.newPage(), entered=await browser.newPage()
+    const logs=[]
+    for(const p of [stuck,entered]){
+      p.on('console',m=>{if(m.text().startsWith('[Dropbeam]'))logs.push(m.text())})
+      await p.addInitScript(()=>{
+        const original=window.setTimeout
+        window.setTimeout=(fn,ms,...args)=>{
+          if(ms===40000)window.expireConnection=fn
+          return original(fn,ms,...args)
+        }
+      })
+    }
+    await entered.route('http://127.0.0.1:8790/**',r=>r.request().postDataJSON().op==='answer'?
+      r.fulfill({status:200,headers:{'Access-Control-Allow-Origin':'*'},json:{ok:true}}):r.continue())
+    await stuck.goto(url)
+    await stuck.setInputFiles('#pick',{name:'private-probe.bin',mimeType:'application/octet-stream',buffer:randomBytes(10)})
+    await stuck.waitForSelector('#link')
+    const invitation=await stuck.inputValue('#link')
+    const answer=entered.waitForResponse(r=>r.request().postDataJSON()?.op==='answer')
+    await entered.goto(invitation)
+    await answer
+    await entered.waitForFunction(()=>window.expireConnection!==undefined)
+    for(const p of [stuck,entered])await p.evaluate(()=>window.expireConnection())
+    const statuses=await Promise.all([stuck,entered].map(p=>p.innerText('#status')))
+    console.log('Timeout regression',statuses)
+    assert.match(statuses[0],/WAIT_ANSWER/)
+    assert.match(statuses[1],/ICE_CONNECT/)
+    assert.ok(logs.some(l=>l.includes('sender')&&l.includes('WAIT_ANSWER')&&l.includes('TIMEOUT')))
+    assert.ok(logs.some(l=>l.includes('receiver')&&l.includes('ICE_CONNECT')&&l.includes('TIMEOUT')))
+    assert.ok(!logs.some(l=>l.includes(invitation.split('#')[1])||/private-probe|candidate:|ice-pwd|[0-9a-f]{8}-[0-9a-f]{4}-|\d+\.\d+\.\d+\.\d+/i.test(l)))
+    await stuck.close()
+    await entered.close()
     const failures=[]
     for(const [fault,expected] of [['html','SIGNAL_FORMAT'],['limit','HTTP 429'],['wasm','WASM'],['network','SIGNAL_NETWORK'],['qr','QR_UNAVAILABLE'],['timeoutAPI','Код для получателя']]){
       const p=await browser.newPage()
@@ -130,6 +163,11 @@ try{
         await b.getByText('Принять файл').click()
         await b.waitForSelector('#save')
         await a.getByText('Получатель подтвердил',{exact:false}).waitFor()
+        const journal=await a.inputValue('#logText')
+        for(const event of ['WAIT_JOIN','WAIT_ANSWER','CHANNEL_OPEN','VERIFY','TRANSFER','END'])
+          assert.ok(journal.includes(event),'Missing journal entry '+event)
+        assert.ok(!journal.includes('пример.bin')&&!journal.includes(link.split('#')[1]))
+        assert.ok(await a.isVisible('#diagnostics'))
         assert.equal(await b.textContent('#mode'),'WebRTC')
         const downloaded=b.waitForEvent('download')
         await b.click('#save')
