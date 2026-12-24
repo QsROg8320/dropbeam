@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Dropbeam · Передача файлов</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6ef;color:#162d2b;font:16px/1.5 system-ui,sans-serif}header,main,footer{width:min(1060px,90%);margin:auto}header,footer{display:flex;align-items:center;justify-content:space-between;padding:25px 0}header{border-bottom:1px solid #cbd4cb}strong{font-size:24px;letter-spacing:-1px}i{display:inline-block;background:#196858;color:#ccff72;border-radius:12px;width:36px;text-align:center;font-style:normal;margin-right:9px}small,footer,p{color:#506460}main{display:grid;grid-template-columns:1fr 1fr;gap:6%;align-items:center;min-height:72vh;padding:48px 0}h1{font-size:clamp(42px,5.5vw,76px);line-height:1.03;letter-spacing:-.055em;margin:18px 0}em{font-style:normal;color:#147462}p{max-width:400px;font-size:18px}section{background:white;padding:26px;border-radius:28px;box-shadow:0 16px 50px #17392710;min-width:0;text-align:center}#zone{display:grid;place-items:center;padding:30px 12px;border:2px dashed #a0beaf;background:#f4faf5;border-radius:18px;margin-bottom:16px;overflow-wrap:anywhere}#zone.over{background:#dbffab}svg{width:164px}h2{font-size:21px;margin:10px 0}button,a.download{cursor:pointer;border:0;border-radius:14px;background:#145e51;color:white;padding:16px;font:600 16px system-ui;width:100%;display:block;text-decoration:none}button:hover{background:#104b42}button:disabled{opacity:.6}input,progress{width:100%;margin:0 0 12px;accent-color:#197965;padding:12px;border:1px solid #aac3b8;border-radius:10px}#status{margin:14px 0 0;font-size:14px}footer{border-top:1px solid #cbd4cb;font-size:14px}a{color:inherit}#reset{display:inline-block;margin-top:12px;font-size:14px}[hidden]{display:none!important}@media(max-width:720px){main{display:block;padding:24px 0}section{padding:16px}header{padding:16px 0}p{font-size:16px}#zone{padding:12px}svg{width:120px}}
+</style>
+<header><strong><i>↗</i>Dropbeam</strong><small>● &nbsp; AES-256-GCM</small></header>
+<main><article><small>01 &nbsp; / &nbsp; ОБМЕН ФАЙЛАМИ</small><h1 id="title">Из рук<br><em>в руки.</em></h1><p id="intro">Выберите файл и передайте ссылку получателю в личном чате. Оставьте вкладку открытой до конца передачи.</p></article>
+<section>
+<div id="zone">
+<svg viewBox="0 0 180 120" fill="none" stroke="#154b42" stroke-width="3" stroke-linejoin="round"><path d="M31 92h117" stroke-dasharray="4 6"/><rect x="43" y="24" width="76" height="77" rx="9" fill="#70c3a3" transform="rotate(-14 81 62)"/><path fill="#ccff79" d="M73 13h51l19 20v62a8 8 0 0 1-8 8H73a8 8 0 0 1-8-8V21a8 8 0 0 1 8-8Z"/><path d="M123 13v21h20M104 83V44m-17 17 17-17 17 17M28 37H12m23 14H22m137 14h16"/></svg>
+<h2 id="name">Перетащите файл сюда</h2><small id="size">Один файл до 256 МиБ</small></div>
+<input id="pick" type="file" hidden><input id="link" aria-label="Ссылка с ключом" readonly hidden>
+<progress id="bar" hidden></progress><button id="action">Выбрать файл</button><a hidden class="download" id="save">Сохранить файл</a>
+<div id="status" role="status">Сквозное шифрование в браузере</div>
+<a id="reset" hidden>Отменить</a></section></main>
+<footer><span id="mode">WebRTC · без регистрации</span><a href="https://github.com/QsROg8320/dropbeam" target="_blank" rel="noreferrer">Код на GitHub ↗</a></footer>
+<script src="peerjs.min.js"></script><script type="module" src="app.js"></script></html>
