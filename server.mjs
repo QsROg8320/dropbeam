@@ -6,7 +6,7 @@ const host='127.0.0.1'
 PeerServer({host,port:9000,path:'/peer'})
 const server=createServer((req,res)=>{
   const path=req.url==='/'?'/index.html':req.url
-  if(!['/index.html','/app.js','/qr.js','/peerjs.min.js'].includes(path))return res.writeHead(404).end()
+  if(!['/index.html','/app.js','/qr.js','/peerjs.min.js','/pair.js','/pake.js','/pake.wasm'].includes(path))return res.writeHead(404).end()
   res.setHeader('Content-Type',path.endsWith('.js')?'text/javascript':'text/html')
   res.end(readFileSync(new URL('./docs'+path,import.meta.url)))
 })

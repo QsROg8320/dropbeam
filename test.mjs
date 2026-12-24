@@ -8,7 +8,8 @@ if(!process.env.SITE)await import('./server.mjs')
 let browser
 try{
   browser=await chromium.launch({channel:'chrome'})
-  for(const mode of process.env.SITE?['blocked','WebRTC']:['blocked','WebRTC','Relay','empty','invalid']){
+  for(const mode of process.env.SITE?['pin','scan','manual']:['pin','scan','wrong','blocked','WebRTC','Relay','empty','invalid']){
+    const pairing=['pin','scan','wrong'].includes(mode)
     const a=await browser.newPage(), b=await browser.newPage()
     for(const page of [a,b]){
       page.setDefaultTimeout(24000)
@@ -31,11 +32,13 @@ try{
         original(format,algorithm==='AES-GCM'?new Uint8Array(32):data,algorithm,...args)
     })
     try{
-      await a.goto(mode==='blocked'&&!process.env.SITE?'https://dropbeam.test/':url)
+      await a.goto(mode==='blocked'?'https://dropbeam.test/':pairing&&!process.env.SITE?url+'#_send':url)
+      if(mode==='manual')await a.check('#direct')
       await a.setInputFiles('#pick',{name:'пример.bin',mimeType:'application/octet-stream',buffer:bytes})
       await a.waitForSelector('#link',{timeout:mode==='blocked'?14000:24000})
       const link=await a.inputValue('#link')
-      if(mode!=='blocked')assert.equal(new URL(link).hash.length,23)
+      if(pairing)assert.match(new URL(link).hash,/^#\d{6}$/)
+      else if(!['manual','blocked'].includes(mode))assert.equal(new URL(link).hash.length,23)
       const pixels=await a.locator('#qr img').evaluate(async img=>{
         await img.decode()
         const canvas=document.createElement('canvas')
@@ -46,8 +49,18 @@ try{
       })
       const scan=jsQR(Uint8ClampedArray.from(pixels.data),pixels.w,pixels.w)
       assert.ok(scan?.data===link,'QR does not match link')
-      await b.goto(scan.data)
-      if(mode==='blocked'){
+      if(mode==='pin'||mode==='wrong'){
+        await b.goto(url)
+        const pin=await a.textContent('#pin')
+        await b.fill('#digits',mode==='pin'?pin:pin.slice(0,5)+(Number(pin[5])+1)%10)
+        await b.click('#join button')
+      }else await b.goto(scan.data)
+      if(mode==='wrong'){
+        await b.getByText('Код не подошёл',{exact:false}).waitFor()
+        assert.equal(await b.isVisible('#save'),false)
+        continue
+      }
+      if(['blocked','manual'].includes(mode)){
         await b.waitForSelector('#answer')
         await a.fill('#reply','invalid')
         await a.click('#apply')
@@ -68,6 +81,12 @@ try{
         const file=await downloaded
         assert.equal(file.suggestedFilename(),'пример.bin')
         assert.ok(readFileSync(await file.path()).equals(bytes))
+        if(mode==='pin'){
+          const replay=await browser.newPage()
+          await replay.goto(link)
+          await replay.getByText('Код не подошёл',{exact:false}).waitFor({timeout:10000})
+          await replay.close()
+        }
         await b.getByText('Файл получен и проверен',{exact:false}).waitFor({timeout:2000})
       }
       assert.equal(await a.locator('#qr img').count(),0)

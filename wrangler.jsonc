@@ -1,0 +1,15 @@
+{
+  "name":"dropbeam-pair",
+  "main":"worker.js",
+  "compatibility_date":"2026-06-01",
+  "workers_dev":true,
+  "durable_objects":{"bindings":[{"name":"ROOMS","class_name":"Room"}]},
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Room"]}],
+  "ratelimits":[{"name":"LIMIT","namespace_id":"17651","simple":{"limit":10,"period":60}}],
+  "vars":{"ORIGIN":"https://qsrog8320.github.io"},
+  "env":{"local":{
+    "vars":{"ORIGIN":"http://127.0.0.1:8787"},
+    "durable_objects":{"bindings":[{"name":"ROOMS","class_name":"Room"}]},
+    "ratelimits":[{"name":"LIMIT","namespace_id":"17651","simple":{"limit":60,"period":60}}]
+  }}
+}

@@ -2,10 +2,13 @@ const $ = id => document.getElementById(id)
 const base = location.origin + location.pathname
 const fragment=location.hash.slice(1)
 const manualInvite=fragment.startsWith('m.')
-const token=manualInvite?fragment.split('.')[1]:fragment
+const token=manualInvite?fragment.split('.')[1]:fragment==='_send'?'':fragment
 let pc,manual=false
 const receiving = !!token
 const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
+const endpoint=local?'http://127.0.0.1:8790/':'https://dropbeam-pair.qsrog8320.workers.dev/'
+const paired=/^\d{6}$/.test(token)||(!receiving&&(fragment==='_send'||(!local&&location.hostname==='qsrog8320.github.io')))
+let session
 // Set only to a trusted WSS endpoint operated by your organization.
 const relay = local ? 'ws://' + location.host : ''
 const options = local ? {host:location.hostname,port:9000,path:'/peer',secure:false,config:{iceServers:[]}} :
@@ -20,6 +23,8 @@ const show = (name,size) => {
 }
 $('reset').href=base
 function hideInvite(){
+  $('ticket').hidden=true
+  $('pin').textContent=''
   $('manual').hidden=$('exchange').hidden=$('answer').hidden=true
   $('answer').value=$('reply').value=''
   $('qr').hidden=$('link').hidden=true
@@ -29,6 +34,7 @@ function hideInvite(){
 function stop(message){
   if(done)return
   done=true
+  session?.cancel()
   pc?.close()
   hideInvite()
   clearTimeout(timer)
@@ -176,7 +182,7 @@ function connect(c){
   c.on('error',fallback)
   c.on('open',()=>channel('WebRTC',b=>c.send(b),f=>c.on('data',f),f=>c.on('close',f)))
 }
-async function manualConnection(){
+async function manualConnection(pairing){
   if(active||done||manual)return
   manual=true
   ready=false
@@ -185,10 +191,10 @@ async function manualConnection(){
   $('action').hidden=true
   peer?.destroy()
   socket?.close()
-  watch(900000)
-  $('mode').textContent='WebRTC · вручную'
+  watch(pairing?40000:900000)
+  $('mode').textContent=pairing?'WebRTC · по коду':'WebRTC · вручную'
   status('Подготовка прямого соединения…')
-  pc=new RTCPeerConnection({iceServers:[]})
+  pc=new RTCPeerConnection(pairing?options.config:{iceServers:[]})
   const attach=dc=>{
     dc.binaryType='arraybuffer'
     dc.onopen=()=>channel('WebRTC',b=>dc.send(b),f=>dc.onmessage=e=>f(e.data),f=>dc.onclose=f)
@@ -214,7 +220,7 @@ async function manualConnection(){
   }
   if(receiving){
     pc.ondatachannel=e=>attach(e.channel)
-    await apply(fragment.split('.')[2],'offer')
+    await apply(pairing?await pairing.wait('readOffer'):fragment.split('.')[2],'offer')
   }else attach(pc.createDataChannel('file'))
   await pc.setLocalDescription()
   if(pc.iceGatheringState!=='complete')await new Promise(resolve=>{
@@ -229,6 +235,14 @@ async function manualConnection(){
   const iv=crypto.getRandomValues(new Uint8Array(12))
   const bytes=await crypto.subtle.encrypt(auth(iv,type),key,await new Response(stream).arrayBuffer())
   const code=btoa(String.fromCharCode(...iv,...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
+  if(pairing){
+    if(receiving)await pairing.request('answer',code)
+    else{
+      await pairing.request('offer',code)
+      await apply(await pairing.wait('readAnswer'),'answer')
+    }
+    return
+  }
   if(receiving){
     $('intro').textContent='Верните код отправителю в личном чате и оставьте вкладку открытой.'
     $('name').textContent='Код для отправителя'
@@ -263,6 +277,27 @@ async function begin(){
   status('Подключаемся…')
   watch(35000)
   if(receiving)history.replaceState(null,'',base)
+  if(paired&&!$('direct').checked){
+    watch(180000)
+    try{
+      const {pair}=await import('./pair.js')
+      session=await pair(endpoint,token,pin=>{
+        $('link').value=base+'#'+pin
+        $('ticket').hidden=false
+        $('pin').textContent=pin
+        publish()
+        watch(180000)
+        status('Покажите QR-код или сообщите шесть цифр получателю лично.')
+      })
+      if(done)return session.cancel()
+      id=session.room
+      key=session.key
+      await manualConnection(session)
+    }catch{
+      stop(receiving?'Код не подошёл, истёк или сервис недоступен. Запросите новый код.':'Не удалось связать устройства. Создайте новый код или выберите ручной режим.')
+    }
+    return
+  }
   const decode=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0))
   let raw
   if(/^[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}$/.test(token)){
@@ -304,6 +339,7 @@ function choose(f){
   if(!f||file||receiving)return
   if(f.size>limit)return status('Файл больше 256 МиБ. Выберите другой.')
   file=f
+  $('join').hidden=true
   $('offline').hidden=true
   show(f.name,f.size)
   begin().catch(()=>stop('Не удалось начать передачу.'))
@@ -316,6 +352,15 @@ if(receiving){
   $('action').hidden=true
   begin().catch(()=>stop('Не удалось открыть ссылку.'))
 }else{
+  if(paired||local){
+    $('join').hidden=false
+    $('join').onsubmit=e=>{
+      e.preventDefault()
+      location.replace(base+'#'+$('digits').value)
+      location.reload()
+    }
+    $('digits').oninput=e=>e.target.value=e.target.value.replace(/\D/g,'')
+  }
   $('offline').hidden=false
   $('action').onclick=()=>$('pick').click()
   $('pick').onchange=e=>choose(e.target.files[0])
@@ -323,4 +368,5 @@ if(receiving){
   $('zone').ondragleave=()=>$('zone').classList.remove('over')
   $('zone').ondrop=e=>{e.preventDefault();$('zone').classList.remove('over');choose(e.dataTransfer.files[0])}
 }
+
 
