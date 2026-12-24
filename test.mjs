@@ -1,4 +1,5 @@
 import {chromium} from 'playwright'
+import jsQR from 'jsqr'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {randomBytes} from 'node:crypto'
@@ -16,12 +17,28 @@ try{
     }
     if(mode==='Relay')await b.addInitScript(()=>document.addEventListener('DOMContentLoaded',()=>{Peer.prototype.connect=()=>({on(){}})}))
     const bytes=randomBytes(mode==='empty'?0:1048579)
+    if(mode==='invalid')await b.addInitScript(()=>{
+      const original=crypto.subtle.importKey.bind(crypto.subtle)
+      crypto.subtle.importKey=(format,data,algorithm,...args)=>
+        original(format,algorithm==='AES-GCM'?new Uint8Array(32):data,algorithm,...args)
+    })
     try{
       await a.goto(url)
       await a.setInputFiles('#pick',{name:'пример.bin',mimeType:'application/octet-stream',buffer:bytes})
       await a.waitForSelector('#link')
       const link=await a.inputValue('#link')
-      await b.goto(mode==='invalid'?link.replace(/\.(?=.{43}$)./,s=>s==='.x'?'.y':'.x'):link)
+      assert.equal(new URL(link).hash.length,23)
+      const pixels=await a.locator('#qr img').evaluate(async img=>{
+        await img.decode()
+        const canvas=document.createElement('canvas')
+        const w=canvas.width=canvas.height=img.naturalWidth
+        const ctx=canvas.getContext('2d')
+        ctx.drawImage(img,0,0)
+        return {w,data:Array.from(ctx.getImageData(0,0,w,w).data)}
+      })
+      const scan=jsQR(Uint8ClampedArray.from(pixels.data),pixels.w,pixels.w)
+      assert.ok(scan?.data===link,'QR does not match link')
+      await b.goto(scan.data)
       if(mode==='invalid'){
         await a.getByText('Ошибка проверки',{exact:false}).waitFor()
         assert.equal(await b.isVisible('#save'),false)
@@ -37,7 +54,9 @@ try{
         assert.ok(readFileSync(await file.path()).equals(bytes))
         await b.getByText('Файл получен и проверен',{exact:false}).waitFor({timeout:2000})
       }
-      console.log(mode,'OK')
+      assert.equal(await a.locator('#qr img').count(),0)
+      assert.equal(await a.inputValue('#link'),'')
+      console.log(mode,'QR OK')
     }finally{
       for(const page of [a,b]){
         console.log(await page.locator('#status').textContent({timeout:1000}).catch(()=>'-'))

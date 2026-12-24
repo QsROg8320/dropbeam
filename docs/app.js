@@ -16,9 +16,15 @@ const show = (name,size) => {
   $('size').textContent=size.toLocaleString('ru')+' байт'
 }
 $('reset').href=base
+function hideInvite(){
+  $('qr').hidden=$('link').hidden=true
+  $('qr').replaceChildren()
+  $('link').value=''
+}
 function stop(message){
   if(done)return
   done=true
+  hideInvite()
   clearTimeout(timer)
   status(message)
   $('action').hidden=$('link').hidden=true
@@ -35,6 +41,14 @@ function publish(){
   if(ready||done||receiving)return
   ready=true
   $('link').hidden=false
+  if(typeof qrcode==='function'){
+    const code=qrcode(0,'M')
+    code.addData($('link').value)
+    code.make()
+    $('qr').innerHTML=code.createImgTag(5,20,'QR-код для получения файла')
+    $('qr').append('Наведите камеру телефона')
+    $('qr').hidden=false
+  }
   $('action').disabled=false
   $('action').textContent='Скопировать ссылку'
   $('action').onclick=async()=>{
@@ -66,7 +80,7 @@ function channel(transport,send,onData,onClose){
     active=write
     $('mode').textContent=transport
     $('action').hidden=$('link').hidden=true
-    $('link').value=''
+    hideInvite()
     watch(300000)
     if(transport==='WebRTC')socket?.close()
     else peer?.destroy()
@@ -160,17 +174,26 @@ async function begin(){
   $('action').disabled=true
   status('Подключаемся…')
   watch(35000)
-  let secret
-  if(receiving){
-    if(!/^[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}$/.test(token))return stop('Неверная ссылка.')
-    ;[id,secret]=token.split('.')
-    history.replaceState(null,'',base)
+  if(receiving)history.replaceState(null,'',base)
+  const decode=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0))
+  let raw
+  if(/^[a-f0-9-]{36}\.[A-Za-z0-9_-]{43}$/.test(token)){
+    // Accept invitations made by an older sender.
+    id=token.split('.')[0]
+    raw=decode(token.split('.')[1])
   }else{
-    id=crypto.randomUUID()
-    secret=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll('+','-').replaceAll('/','_').slice(0,43)
-    $('link').value=base+'#'+id+'.'+secret
+    if(receiving&&!/^[A-Za-z0-9_-]{21}[AQgw]$/.test(token))return stop('Неверная ссылка.')
+    const seed=receiving?decode(token):crypto.getRandomValues(new Uint8Array(16))
+    const root=await crypto.subtle.importKey('raw',seed,'HKDF',false,['deriveBits'])
+    const derive=(label,bits)=>crypto.subtle.deriveBits({
+      name:'HKDF',hash:'SHA-256',salt:enc.encode('dropbeam-v2'),info:enc.encode(label)
+    },root,bits)
+    const hex=Array.from(new Uint8Array(await derive('peer-id',128)),b=>b.toString(16).padStart(2,'0')).join('')
+    id=[hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+    raw=await derive('file-key',256)
+    if(!receiving)$('link').value=base+'#'+btoa(String.fromCharCode(...seed)).replaceAll('+','-').replaceAll('/','_').slice(0,22)
   }
-  key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(secret.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0)),'AES-GCM',false,['encrypt','decrypt'])
+  key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])
   if(!receiving)fallback()
   else setTimeout(fallback,8000)
   peer=new Peer(receiving?crypto.randomUUID():id,options)
