@@ -8,20 +8,38 @@ const randomDigits=n=>{
   }
   return digits
 }
-export async function pair(endpoint,pin,invite){
+export async function pair(endpoint,pin,invite,stage){
   const receiver=!!pin
+  stage('CRYPTO')
   const auth=crypto.randomUUID()
   const deadline=Date.now()+180000
-  const {instance}=await WebAssembly.instantiate(await (await fetch('./pake.wasm')).arrayBuffer(),{'./index_bg.js':spake})
+  stage('WASM_LOAD')
+  let response=await fetch('./pake.wasm')
+  if(!response.ok)throw Object.assign(Error(),{http:response.status})
+  stage('WASM')
+  let binary=await response.arrayBuffer()
+  if(!WebAssembly.validate(binary)){
+    response=await fetch('./pake.wasm',{cache:'reload'})
+    binary=await response.arrayBuffer()
+  }
+  const {instance}=await WebAssembly.instantiate(binary,{'./index_bg.js':spake})
   spake.init(instance.exports)
   let room,state,own,other,closed=false
   async function request(op,data){
     if(Date.now()>deadline||closed)throw Error('expired')
-    const r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',
-      keepalive:op==='cancel',signal:AbortSignal.timeout(9000)})
+    if(op!=='cancel')stage('SIGNAL_NETWORK',op)
+    const controller=new AbortController()
+    const timeout=setTimeout(()=>controller.abort(),15000)
+    let r
+    try{
+      r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',
+        keepalive:op==='cancel',signal:controller.signal})
+    }finally{clearTimeout(timeout)}
     if(r.status===409&&op==='create')return null
-    if(!r.ok)throw Error('pair')
+    if(!r.ok)throw Object.assign(Error(),{http:r.status})
+    if(op!=='cancel')stage('SIGNAL_FORMAT',op)
     const result=await r.json()
+    if(!result||(['create','cancel','offer','answer'].includes(op)?result.ok!==true:typeof result.data!=='string'))throw Error()
     if(op==='readAnswer'&&result.data)closed=true
     return result
   }
@@ -42,18 +60,20 @@ export async function pair(endpoint,pin,invite){
       pin=randomDigits(2)+Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>alphabet[n%32]).join('')
     }
     room=pin.slice(0,2)
+    stage('SPAKE2')
     state=spake.start('dropbeam/v3/'+room,pin)
     own=btoa(String.fromCharCode(...spake.msg(state)))
     const r=await request(receiver?'join':'create',own)
     if(r){other=r.data;break}
     state.free()
-    if(i===5)throw Error('busy')
+    if(i===5){stage('BUSY');throw Error('busy')}
   }
   window.addEventListener('pagehide',cancel,{once:true})
   if(!receiver){
     invite(pin)
     other=await wait('share')
   }
+  stage('KEY')
   if(other===own||other.length!==44)throw Error('share')
   const shared=spake.finish(state,Uint8Array.from(atob(other),c=>c.charCodeAt(0)))
   if(shared.length!==32)throw Error('key')

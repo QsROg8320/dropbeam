@@ -13,6 +13,22 @@ try{
   }
   browser=await chromium.launch({channel:'chrome'})
   if(!process.env.SITE){
+    const failures=[]
+    for(const [fault,expected] of [['html','SIGNAL_FORMAT'],['limit','HTTP 429'],['wasm','WASM'],['network','SIGNAL_NETWORK'],['qr','QR_UNAVAILABLE'],['timeoutAPI','Код для получателя']]){
+      const p=await browser.newPage()
+      if(fault==='wasm')await p.route('**/pake.wasm*',r=>r.fulfill({status:200,body:'<html>invalid</html>'}))
+      if(['html','limit','network'].includes(fault))await p.route('http://127.0.0.1:8790/**',r=>fault==='network'?r.abort():r.fulfill({status:fault==='limit'?429:200,headers:{'Access-Control-Allow-Origin':'*'},body:'<html>unexpected</html>'}))
+      await p.goto(url)
+      if(fault==='qr')await p.evaluate(()=>{window.qrcode=()=>{throw Error('QR failed')}})
+      if(fault==='timeoutAPI')await p.evaluate(()=>{AbortSignal.timeout=undefined})
+      await p.setInputFiles('#pick',{name:'probe.txt',mimeType:'text/plain',buffer:Buffer.from('test')})
+      await p.waitForFunction(()=>document.querySelector('#reset').textContent==='Новая передача'||!document.querySelector('#link').hidden)
+      const actual=await p.innerText('#status')
+      if(!(await p.innerText('body')).includes(expected))failures.push([fault,actual])
+      if(await p.isVisible('#link')!==['qr','timeoutAPI'].includes(fault))failures.push([fault,'invite visibility'])
+      await p.close()
+    }
+    assert.deepEqual(failures,[])
     const sender=await browser.newPage()
     await sender.goto(url)
     await sender.evaluate(()=>{

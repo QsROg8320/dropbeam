@@ -10,6 +10,28 @@ const enc = new TextEncoder(), dec = new TextDecoder()
 const limit = 256*1024*1024, block = 12288
 let id,key,file,active,timer,started,done=false,ready=false
 const status = s => $('status').textContent=s
+let phase='MODULE',operation=''
+function stage(next,op=''){phase=next;operation=op}
+function report(error){
+  const label=phase+(operation?' · '+operation:'')+(error.http?' · HTTP '+error.http:'')
+  const messages={
+    MODULE:'Не удалось загрузить модуль подключения. Обновите страницу.',
+    CRYPTO:'В браузере недоступна Web Crypto. Откройте сайт по HTTPS в актуальном браузере.',
+    WASM_LOAD:'Не удалось загрузить pake.wasm с GitHub Pages.',
+    WASM:'Не удалось запустить WebAssembly. Проверьте поддержку WebAssembly в браузере.',
+    SPAKE2:'Не удалось создать ключи SPAKE2. Обновите страницу.',
+    BUSY:'Все выбранные комнаты заняты. Повторите попытку через минуту.',
+    KEY:'Не удалось согласовать ключ. Создайте новый код.',
+    SIGNAL_NETWORK:error.name==='AbortError'?'Cloudflare не ответил за 15 секунд.':'Браузер не получил доступ к dropbeam-pair.qsrog8320.workers.dev. Проверьте доступность сервиса.',
+    SIGNAL_FORMAT:'Сервис подключения вернул неожиданный ответ вместо данных сеанса.',
+    WEBRTC:'Не удалось запустить WebRTC. Проверьте поддержку браузера.',
+    SDP:'Код не подошёл или параметры соединения повреждены. Запросите новый код.'
+  }
+  const http={429:'Слишком много подключений. Подождите минуту.',410:'Код не подошёл или истёк. Запросите новый код.',403:operation==='join'?'Код не подошёл или уже занят. Запросите новый код.':'Доступ к сервису подключения отклонён.'}
+  const message=error.http?(http[error.http]||'Сервер отклонил запрос. Повторите попытку позже.'):messages[phase]
+  console.warn('Dropbeam',label)
+  stop((message||'Не удалось начать передачу.')+' ['+label+']')
+}
 const show = (name,size) => {
   $('name').textContent=name
   $('size').textContent=size.toLocaleString('ru')+' байт'
@@ -43,21 +65,21 @@ function publish(){
   if(ready||done||receiving)return
   ready=true
   $('link').hidden=false
-  if(typeof qrcode==='function'&&$('link').value.length<2200){
+  try{
     const code=qrcode(0,'M')
     code.addData($('link').value)
     code.make()
     $('qr').innerHTML=code.createImgTag(5,20,'QR-код для получения файла')
     $('qr').append('Наведите камеру телефона')
     $('qr').hidden=false
-  }
+  }catch{$('qr').hidden=true}
   $('action').disabled=false
   $('action').textContent='Скопировать ссылку'
   $('action').onclick=async()=>{
     try{await navigator.clipboard.writeText($('link').value);$('action').textContent='Ссылка скопирована ✓'}
     catch{$('link').select();status('Скопируйте выделенную ссылку вручную.')}
   }
-  status('Покажите QR-код или сообщите код лично.')
+  status($('qr').hidden?'QR недоступен. Передайте код или ссылку. [QR_UNAVAILABLE]':'Покажите QR-код или сообщите код лично.')
   watch(180000)
 }
 function progress(n,total){
@@ -190,6 +212,7 @@ function channel(transport,send,onData,onClose){
   }
 }
 async function connect(pairing){
+  stage('WEBRTC')
   hideInvite()
   $('action').hidden=true
   watch(40000)
@@ -204,6 +227,7 @@ async function connect(pairing){
   }
   const auth=(iv,type)=>({name:'AES-GCM',iv,additionalData:enc.encode('manual/'+id+'/'+type)})
   async function apply(code,type){
+    stage('SDP')
     if(!code||code.length>24000)throw Error()
     const bytes=Uint8Array.from(atob(code.trim().replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0))
     const packed=await crypto.subtle.decrypt(auth(bytes.slice(0,12),type),key,bytes.slice(12))
@@ -216,6 +240,7 @@ async function connect(pairing){
       sdp+=dec.decode(chunk.value)
       if(sdp.length>64000){await reader.cancel();throw Error()}
     }
+    stage('WEBRTC')
     await pc.setRemoteDescription({type,sdp})
   }
   if(receiving){
@@ -252,22 +277,19 @@ async function begin(){
   if(receiving)history.replaceState(null,'',base)
   if(receiving&&!/^[0-9]{2}[2-9A-HJ-NP-Z]{6}$/.test(token))return stop('Неверный код. Попросите новый.')
     try{
-      const {pair}=await import('./pair.js')
+      const {pair}=await import('./pair.js?v=4')
       session=await pair(endpoint,token,pin=>{
         $('link').value=base+'#'+pin
         $('ticket').hidden=false
         $('pin').textContent=pin.slice(0,2)+'-'+pin.slice(2,6)+'-'+pin.slice(6)
         publish()
         watch(180000)
-        status('Покажите QR-код или сообщите код получателю лично.')
-      })
+      },stage)
       if(done)return session.cancel()
       id=session.room
       key=session.key
       await connect(session)
-    }catch{
-      stop(receiving?'Код не подошёл, истёк или сервис недоступен. Запросите новый код.':'Не удалось связать устройства. Проверьте сеть и создайте новый код.')
-    }
+    }catch(error){report(error)}
 }
 function choose(f){
   if(!f||file||receiving)return
@@ -295,6 +317,11 @@ if(receiving){
     $('digits').oninput=e=>e.target.value=e.target.value.toUpperCase().replace(/[-\s]/g,'').slice(0,8)
 
   $('action').onclick=()=>$('pick').click()
+  if(location.search==='?check'){
+    $('action').textContent='Проверить создание кода'
+    $('intro').textContent='Проверка с пустым тестовым файлом. Доступ к вашим файлам не требуется.'
+    $('action').onclick=()=>choose(new File([],'test.txt'))
+  }
   $('pick').onchange=e=>choose(e.target.files[0])
   $('zone').ondragover=e=>{e.preventDefault();$('zone').classList.add('over')}
   $('zone').ondragleave=()=>$('zone').classList.remove('over')
