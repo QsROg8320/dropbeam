@@ -18,6 +18,8 @@ try{
       r.on('pageerror',e=>errors.push(e.message))
       r.on('console',m=>{if(m.text().startsWith('[Dropbeam]'))events.push(m.text())})
       await r.addInitScript(scenario=>{
+        // Exercise terminal RTC failure when the browser also lacks WebSocket.
+        window.WebSocket=undefined
         const timer=window.setTimeout
         window.setTimeout=(fn,ms,...args)=>{
           if(ms===40000)window.testTimeout=fn
@@ -142,10 +144,23 @@ try{
     await sender.close()
     console.log('Cancel cleanup OK')
   }
-  for(const mode of process.env.SITE?['pin','scan','race']:['pin','race','reject','scan','wrong','blocked','empty','invalid']){
+  for(const mode of process.env.SITE?['relay','pin','scan','race']:['relay','noRTC','relayReject','relayEmpty','pin','race','reject','scan','wrong','blocked','empty','invalid']){
+    const viaSocket=mode.startsWith('relay')||mode==='noRTC'
     const a=await browser.newPage()
     let b=await browser.newPage()
+    const frames=[]
     for(const page of [a,b]){
+      if(viaSocket){
+        page.on('websocket',ws=>ws.on('framesent',e=>{if(Buffer.isBuffer(e.payload))frames.push(e.payload)}))
+        await page.addInitScript(mode=>{
+          if(mode==='noRTC'){window.RTCPeerConnection=undefined;return}
+          // Gather real SDP, but make a direct connection impossible on both sides.
+          const set=RTCPeerConnection.prototype.setRemoteDescription
+          RTCPeerConnection.prototype.setRemoteDescription=function(desc){
+            return set.call(this,{...desc,sdp:desc.sdp.replace(/^a=(candidate:.*|end-of-candidates)\r?\n/gm,'')})
+          }
+        },mode)
+      }
       page.setDefaultTimeout(24000)
       if(mode==='blocked'){
         await page.routeWebSocket(/peerjs\.com/,socket=>socket.close())
@@ -154,7 +169,7 @@ try{
       page.on('pageerror',e=>console.error(e.message))
       page.on('console',m=>{if(m.type()==='error')console.log(m.text().split('#')[0])})
     }
-    const bytes=randomBytes(mode==='empty'?0:1048579)
+    const bytes=randomBytes(mode==='empty'||mode==='relayEmpty'?0:1048579)
     if(mode==='invalid')await b.addInitScript(()=>{
       const original=crypto.subtle.encrypt.bind(crypto.subtle)
       crypto.subtle.encrypt=async(params,key,data)=>{
@@ -212,7 +227,15 @@ try{
         assert.match(await b.textContent('#verify'),/^\d{6}$/)
         assert.ok(!(await b.textContent('body')).includes('пример.bin'))
         assert.equal(await b.isVisible('#save'),false)
-        if(mode==='reject'){
+        if(mode==='relay'){
+          const third=await browser.newPage()
+          await third.goto(link)
+          await third.getByText('Код не подошёл',{exact:false}).waitFor()
+          assert.equal(await third.isVisible('#save'),false)
+          await third.close()
+          assert.ok(frames.every(f=>f.length<4096))
+        }
+        if(mode==='reject'||mode==='relayReject'){
           await a.click('#deny')
           await b.getByText('Передача прервана',{exact:false}).waitFor()
           assert.equal(await b.isVisible('#save'),false)
@@ -223,11 +246,15 @@ try{
         await b.waitForSelector('#save')
         await a.getByText('Получатель подтвердил',{exact:false}).waitFor()
         const journal=await a.inputValue('#logText')
-        for(const event of ['WAIT_JOIN','WAIT_ANSWER','CHANNEL_OPEN','VERIFY','TRANSFER','END'])
+        for(const event of ['WAIT_JOIN',viaSocket?'RELAY_READY':'WAIT_ANSWER','CHANNEL_OPEN','VERIFY','TRANSFER','END'])
           assert.ok(journal.includes(event),'Missing journal entry '+event)
         assert.ok(!journal.includes('пример.bin')&&!journal.includes(link.split('#')[1]))
         assert.ok(await a.isVisible('#diagnostics'))
-        assert.equal(await b.textContent('#mode'),'WebRTC')
+        assert.equal(await b.textContent('#mode'),viaSocket?'WSS · Cloudflare':'WebRTC')
+        if(viaSocket){
+          assert.ok(frames.length>=5)
+          assert.ok(frames.every(f=>!f.includes('пример.bin')&&(!bytes.length||!f.includes(bytes.subarray(0,64)))))
+        }
         const downloaded=b.waitForEvent('download')
         await b.click('#save')
         const file=await downloaded

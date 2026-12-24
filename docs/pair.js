@@ -24,7 +24,8 @@ export async function pair(endpoint,pin,invite,stage,log){
   }
   const {instance}=await WebAssembly.instantiate(binary,{'./index_bg.js':spake})
   spake.init(instance.exports)
-  let room,state,own,other,closed=false
+  let room,state,own,other,closed=false,enabled=false
+  const relay=typeof WebSocket==='function'
   async function request(op,data){
     if(Date.now()>deadline||closed)throw Error('expired')
     if(op!=='cancel')stage('SIGNAL_NETWORK',op)
@@ -32,7 +33,7 @@ export async function pair(endpoint,pin,invite,stage,log){
     const timeout=setTimeout(()=>controller.abort(),15000)
     let r
     try{
-      r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',
+      r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data,relay}),cache:'no-store',
         keepalive:op==='cancel',signal:controller.signal})
     }finally{clearTimeout(timeout)}
     if(!r.ok)log('HTTP',op+' '+r.status,true)
@@ -42,7 +43,8 @@ export async function pair(endpoint,pin,invite,stage,log){
     const result=await r.json()
     if(!result||(['create','cancel','offer','answer'].includes(op)?result.ok!==true:typeof result.data!=='string'))throw Error()
     if(result.ok||result.data)log('HTTP',op+' '+r.status+' OK')
-    if(op==='readAnswer'&&result.data)closed=true
+    if((op==='join'||op==='share')&&result.data)enabled=relay&&result.relay===true
+    if(op==='readAnswer'&&result.data&&!enabled)closed=true
     return result
   }
   async function wait(op){
@@ -86,5 +88,8 @@ export async function pair(endpoint,pin,invite,stage,log){
   const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])
   const check=await crypto.subtle.deriveBits({name:'HKDF',hash:'SHA-256',salt:enc.encode('dropbeam-v3'),info:enc.encode('verify/'+room)},root,64)
   const verify=String(new DataView(check).getBigUint64(0)%1000000n).padStart(6,'0')
-  return {key,room,request,wait,cancel,verify}
+  function openSocket(){
+    return new WebSocket(endpoint.replace(/^http/,'ws')+'relay/'+room,['dropbeam-v1',auth])
+  }
+  return {key,room,request,wait,cancel,verify,openSocket:enabled?openSocket:null,consume:()=>{closed=true}}
 }
