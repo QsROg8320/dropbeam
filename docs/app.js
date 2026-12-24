@@ -90,18 +90,36 @@ function hideInvite(){
 function stop(message){
   if(done)return
   log('END',step+' '+message)
-  $('logText').value=lines.join('\n')
-  $('diagnostics').hidden=false
   done=true
+  clearTimeout(timer)
+  status(message)
   $('check').hidden=true
   session?.cancel()
   pc?.close()
   hideInvite()
-  clearTimeout(timer)
-  status(message)
   $('action').hidden=$('link').hidden=true
   $('reset').hidden=false
   $('reset').textContent='Новая передача'
+  // Older cached HTML can lack the journal. Never make cleanup depend on it.
+  let details=$('diagnostics')
+  if(!details){
+    details=document.createElement('details')
+    details.id='diagnostics'
+    const summary=document.createElement('summary')
+    summary.textContent='Журнал подключения'
+    details.append(summary)
+    $('status').after(details)
+  }
+  let output=$('logText')
+  if(!output){
+    output=document.createElement('textarea')
+    output.id='logText'
+    output.readOnly=true
+    output.setAttribute('aria-label','Журнал подключения')
+    details.append(output)
+  }
+  output.value=lines.join('\n')
+  details.hidden=false
 }
 function watch(ms=60000){
   clearTimeout(timer)
@@ -270,9 +288,18 @@ async function connect(pairing){
   $('action').hidden=true
   watch(40000)
   status("Подключение…")
-  pc=new RTCPeerConnection({iceServers:local?[]:[{urls:"stun:stun.l.google.com:19302"}]})
+  pc=new RTCPeerConnection({iceServers:local?[]:[
+    {urls:'stun:stun.cloudflare.com:3478'},
+    {urls:'stun:stun.l.google.com:19302'}
+  ]})
+  let unreachable=false,hostOnly=false
+  const candidateTypes=sdp=>[...new Set([...sdp.matchAll(/^a=candidate:.*? typ (host|srflx|prflx|relay)\b/gm)].map(m=>m[1]))]
   pc.oniceconnectionstatechange=()=>log('ICE',states())
-  pc.onicecandidateerror=e=>log('ICE_ERROR','code='+Number(e.errorCode)+' '+states(),true)
+  pc.onicecandidateerror=e=>{
+    if(e.errorCode===701)unreachable=true
+    const service=e.url?.startsWith('stun:stun.cloudflare.com')?'Cloudflare':e.url?.startsWith('stun:stun.l.google.com')?'Google':'STUN'
+    log('ICE_ERROR',service+' code='+Number(e.errorCode)+' '+states(),true)
+  }
   pc.onicecandidate=e=>{if(e.candidate)log('CANDIDATE',e.candidate.type||'unknown')}
   pc.onsignalingstatechange=()=>log('SIGNALING',pc.signalingState)
   const attach=dc=>{
@@ -291,7 +318,12 @@ async function connect(pairing){
   }
   pc.onconnectionstatechange=()=>{
     log('RTC',states())
-    if(pc.connectionState==='failed')stop('WebRTC не установил прямое соединение или потерял связь. [RTC_FAILED · '+step+']')
+    if(pc.connectionState==='failed'){
+      const reason=hostOnly&&unreachable&&dcState!=='open'?
+        'STUN недоступен (701). Переданы только локальные адреса. Прямое соединение не установлено.':
+        'WebRTC не установил прямое соединение или потерял связь.'
+      stop(reason+' [RTC_FAILED · '+step+']')
+    }
   }
   const auth=(iv,type)=>({name:'AES-GCM',iv,additionalData:enc.encode('manual/'+id+'/'+type)})
   async function apply(code,type){
@@ -310,7 +342,7 @@ async function connect(pairing){
     }
     stage('WEBRTC')
     await pc.setRemoteDescription({type,sdp})
-    log('REMOTE',type+' принят')
+    log('REMOTE',type+' принят · '+candidateTypes(sdp).join(','))
   }
   if(receiving){
     pc.ondatachannel=e=>attach(e.channel)
@@ -320,13 +352,27 @@ async function connect(pairing){
   mark('GATHER','Сбор адресов WebRTC')
   await pc.setLocalDescription()
   if(pc.iceGatheringState!=='complete')await new Promise(resolve=>{
-    const timeout=setTimeout(()=>{log('ICE_GATHER_LIMIT',states(),true);resolve()},4000)
+    // SDP is exchanged once. Allow slow STUN responses before sending host-only SDP.
+    const finish=()=>{
+      clearTimeout(limitTimer)
+      clearTimeout(earlyTimer)
+      pc.onicegatheringstatechange=null
+      resolve()
+    }
+    const earlyTimer=setTimeout(()=>{
+      if(candidateTypes(pc.localDescription?.sdp||'').some(kind=>kind!=='host'))finish()
+      else log('ICE_GATHER_WAIT','Пока нет внешнего адреса. Ждём STUN до 12 секунд.')
+    },4000)
+    const limitTimer=setTimeout(()=>{log('ICE_GATHER_LIMIT',states(),true);finish()},12000)
     pc.onicegatheringstatechange=()=>{
-      if(pc.iceGatheringState==='complete'){clearTimeout(timeout);resolve()}
+      if(pc.iceGatheringState==='complete')finish()
     }
   })
+  if(done)return
   const {type,sdp}=pc.localDescription
-  log('LOCAL',type+' candidates='+(sdp.match(/^a=candidate:/gm)||[]).length+' '+states())
+  const types=candidateTypes(sdp)
+  hostOnly=types.length===1&&types[0]==='host'
+  log('LOCAL',type+' candidates='+(sdp.match(/^a=candidate:/gm)||[]).length+' types='+types.join(',')+' '+states())
   if(!sdp.includes('a=candidate:'))return stop('Браузер не предоставил адрес для прямого соединения.')
   const stream=new Blob([sdp]).stream().pipeThrough(new CompressionStream('gzip'))
   const iv=crypto.getRandomValues(new Uint8Array(12))
@@ -347,7 +393,7 @@ async function connect(pairing){
   }
  }
 async function begin(){
-  log('START','Версия 5')
+  log('START','Версия 6')
   $('reset').hidden=false
   $('action').disabled=true
   status('Подключаемся…')

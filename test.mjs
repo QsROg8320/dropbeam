@@ -7,11 +7,70 @@ const url=process.env.SITE||'http://127.0.0.1:8787/'
 if(!process.env.SITE)await import('./server.mjs')
 let browser,worker
 try{
+  browser=await chromium.launch({channel:'chrome'})
   if(!process.env.SITE){
     const {unstable_dev}=await import('wrangler')
     worker=await unstable_dev('worker.js',{env:'local',port:8790,local:true})
+    const regressions=[]
+    for(const scenario of ['old-html','missing-text','normal','late']){
+      const s=await browser.newPage(),r=await browser.newPage()
+      const errors=[],events=[]
+      r.on('pageerror',e=>errors.push(e.message))
+      r.on('console',m=>{if(m.text().startsWith('[Dropbeam]'))events.push(m.text())})
+      await r.addInitScript(scenario=>{
+        const timer=window.setTimeout
+        window.setTimeout=(fn,ms,...args)=>{
+          if(ms===40000)window.testTimeout=fn
+          return timer(fn,ms,...args)
+        }
+        window.RTCPeerConnection=class {
+          constructor(){
+            window.testRTC=this
+            this.connectionState='connecting'
+            this.iceConnectionState='checking'
+            this.iceGatheringState='gathering'
+            this.localDescription={type:'answer',sdp:'a=candidate:1 1 udp 1 192.0.2.1 1234 typ host\r\n'}
+          }
+          setRemoteDescription(){}
+          setLocalDescription(){
+            this.onicecandidateerror({errorCode:701,url:'stun:stun.l.google.com:19302'})
+            this.onicecandidate({candidate:{type:'host'}})
+            timer(()=>{
+              if(scenario==='late'){
+                this.localDescription.sdp+='a=candidate:2 1 udp 2 192.0.2.2 4567 typ srflx\r\n'
+                this.onicecandidate({candidate:{type:'srflx'}})
+              }
+              this.iceGatheringState='complete'
+              this.onicegatheringstatechange?.()
+            },scenario==='late'?4500:10)
+          }
+          close(){this.closed=true}
+        }
+      },scenario)
+      await s.goto(url)
+      await s.setInputFiles('#pick',{name:'case.bin',mimeType:'application/octet-stream',buffer:randomBytes(1)})
+      await s.waitForSelector('#link')
+      const connected=r.waitForEvent('console',{predicate:m=>m.text().includes('receiver ICE_CONNECT'),timeout:15000})
+      await r.goto(await s.inputValue('#link'))
+      await connected
+      await r.evaluate(scenario=>{
+        if(scenario==='old-html')document.querySelector('#diagnostics').remove()
+        if(scenario==='missing-text')document.querySelector('#logText').remove()
+        testRTC.connectionState='failed'
+        setTimeout(()=>testRTC.onconnectionstatechange(),0)
+        setTimeout(()=>window.testTimeout(),20)
+      },scenario)
+      await r.waitForFunction(()=>window.testRTC.closed===true,null,{timeout:1200}).catch(()=>{})
+      const result=await r.innerText('#status')
+      if(errors.length||!result.includes('RTC_FAILED')||!await r.evaluate(()=>!!testRTC.closed)||events.filter(x=>x.includes(' END ')).length!==1)
+        regressions.push([scenario,errors,result])
+      if(!await r.isVisible('#diagnostics')||!(await r.inputValue('#logText')).includes('RTC_FAILED'))regressions.push('missing final journal')
+      if(scenario==='late'&&!events.some(x=>x.includes('answer candidates=2 types=host,srflx')))regressions.push('late candidate lost')
+      if(scenario!=='late'&&!result.includes('STUN'))regressions.push('no host-only explanation')
+      await s.close();await r.close()
+    }
+    assert.deepEqual(regressions,[])
   }
-  browser=await chromium.launch({channel:'chrome'})
   if(!process.env.SITE){
     // A real recipient joins but the answer never reaches the sender.
     const stuck=await browser.newPage(), entered=await browser.newPage()
@@ -146,7 +205,7 @@ try{
         await a.getByText('Ошибка проверки',{exact:false}).waitFor()
         assert.equal(await b.isVisible('#save'),false)
       }else{
-        await a.waitForSelector('#approve',{timeout:18000})
+        await a.waitForSelector('#approve',{timeout:40000})
         await b.waitForSelector('#verify')
         assert.equal(await b.isVisible('#link'),false)
         assert.equal(await a.textContent('#verify'),await b.textContent('#verify'))
