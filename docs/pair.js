@@ -34,7 +34,10 @@ export async function pair(endpoint,pin,invite){
     closed=true
   }
   for(let i=0;i<6;i++){
-    if(!receiver)pin=randomDigits(6)
+    if(!receiver){
+      const alphabet='23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+      pin=randomDigits(2)+Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>alphabet[n%32]).join('')
+    }
     room=pin.slice(0,2)
     state=spake.start('dropbeam/v3/'+room,pin)
     own=btoa(String.fromCharCode(...spake.msg(state)))
@@ -54,5 +57,7 @@ export async function pair(endpoint,pin,invite){
   const root=await crypto.subtle.importKey('raw',shared,'HKDF',false,['deriveBits'])
   const raw=await crypto.subtle.deriveBits({name:'HKDF',hash:'SHA-256',salt:enc.encode('dropbeam-v3'),info:enc.encode('aes-gcm/'+room)},root,256)
   const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])
-  return {key,room,request,wait,cancel}
+  const check=await crypto.subtle.deriveBits({name:'HKDF',hash:'SHA-256',salt:enc.encode('dropbeam-v3'),info:enc.encode('verify/'+room)},root,64)
+  const verify=String(new DataView(check).getBigUint64(0)%1000000n).padStart(6,'0')
+  return {key,room,request,wait,cancel,verify}
 }

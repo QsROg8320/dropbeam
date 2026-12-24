@@ -5,40 +5,41 @@ import {readFileSync} from 'node:fs'
 import {randomBytes} from 'node:crypto'
 const url=process.env.SITE||'http://127.0.0.1:8787/'
 if(!process.env.SITE)await import('./server.mjs')
-let browser
+let browser,worker
 try{
+  if(!process.env.SITE){
+    const {unstable_dev}=await import('wrangler')
+    worker=await unstable_dev('worker.js',{env:'local',port:8790,local:true})
+  }
   browser=await chromium.launch({channel:'chrome'})
-  for(const mode of process.env.SITE?['pin','scan','manual']:['pin','scan','wrong','blocked','WebRTC','Relay','empty','invalid']){
-    const pairing=['pin','scan','wrong'].includes(mode)
-    const a=await browser.newPage(), b=await browser.newPage()
+  for(const mode of process.env.SITE?['pin','scan','race']:['pin','race','reject','scan','wrong','blocked','empty','invalid']){
+    const a=await browser.newPage()
+    let b=await browser.newPage()
     for(const page of [a,b]){
       page.setDefaultTimeout(24000)
       if(mode==='blocked'){
-        if(!process.env.SITE)await page.route('https://dropbeam.test/**',route=>{
-          const name=new URL(route.request().url()).pathname.slice(1)||'index.html'
-          return ['app.js','qr.js','peerjs.min.js','index.html'].includes(name)?route.fulfill({path:'docs/'+name}):route.abort()
-        })
         await page.routeWebSocket(/peerjs\.com/,socket=>socket.close())
         await page.route(/peerjs\.com/,route=>route.abort())
       }
       page.on('pageerror',e=>console.error(e.message))
       page.on('console',m=>{if(m.type()==='error')console.log(m.text().split('#')[0])})
     }
-    if(mode==='Relay')await b.addInitScript(()=>document.addEventListener('DOMContentLoaded',()=>{Peer.prototype.connect=()=>({on(){}})}))
     const bytes=randomBytes(mode==='empty'?0:1048579)
     if(mode==='invalid')await b.addInitScript(()=>{
-      const original=crypto.subtle.importKey.bind(crypto.subtle)
-      crypto.subtle.importKey=(format,data,algorithm,...args)=>
-        original(format,algorithm==='AES-GCM'?new Uint8Array(32):data,algorithm,...args)
+      const original=crypto.subtle.encrypt.bind(crypto.subtle)
+      crypto.subtle.encrypt=async(params,key,data)=>{
+        if(new TextDecoder().decode(params.additionalData).includes('/WebRTC/'))
+          key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt'])
+        return original(params,key,data)
+      }
     })
     try{
-      await a.goto(mode==='blocked'?'https://dropbeam.test/':pairing&&!process.env.SITE?url+'#_send':url)
-      if(mode==='manual')await a.check('#direct')
+      await a.goto(url)
+      assert.equal(await a.locator('#manual,#offline,#exchange').count(),0)
       await a.setInputFiles('#pick',{name:'пример.bin',mimeType:'application/octet-stream',buffer:bytes})
       await a.waitForSelector('#link',{timeout:mode==='blocked'?14000:24000})
       const link=await a.inputValue('#link')
-      if(pairing)assert.match(new URL(link).hash,/^#\d{6}$/)
-      else if(!['manual','blocked'].includes(mode))assert.equal(new URL(link).hash.length,23)
+      assert.match(new URL(link).hash,/^#\d{2}[2-9A-HJ-NP-Z]{6}$/)
       const pixels=await a.locator('#qr img').evaluate(async img=>{
         await img.decode()
         const canvas=document.createElement('canvas')
@@ -52,30 +53,46 @@ try{
       if(mode==='pin'||mode==='wrong'){
         await b.goto(url)
         const pin=await a.textContent('#pin')
-        await b.fill('#digits',mode==='pin'?pin:pin.slice(0,5)+(Number(pin[5])+1)%10)
+        assert.equal(pin.replaceAll('-',''),new URL(link).hash.slice(1))
+        await b.fill('#digits',mode==='pin'?pin.toLowerCase():pin.slice(0,-1)+(pin.endsWith('A')?'B':'A'))
         await b.click('#join button')
+      }else if(mode==='race'){
+        const c=await browser.newPage()
+        await Promise.all([b.goto(link),c.goto(link)])
+        const winner=await Promise.race([b,c].map(async p=>{await p.waitForSelector('#verify');return p}))
+        const loser=winner===b?c:b
+        await loser.getByText('Код не подошёл',{exact:false}).waitFor()
+        assert.equal(await loser.isVisible('#save'),false)
+        await loser.close()
+        b=winner
       }else await b.goto(scan.data)
       if(mode==='wrong'){
         await b.getByText('Код не подошёл',{exact:false}).waitFor()
         assert.equal(await b.isVisible('#save'),false)
         continue
       }
-      if(['blocked','manual'].includes(mode)){
-        await b.waitForSelector('#answer')
-        await a.fill('#reply','invalid')
-        await a.click('#apply')
-        await a.getByText('Код не подошёл',{exact:false}).waitFor()
-        await a.fill('#reply',await b.inputValue('#answer'))
-        await a.click('#apply')
-      }
       if(mode==='invalid'){
         await a.getByText('Ошибка проверки',{exact:false}).waitFor()
         assert.equal(await b.isVisible('#save'),false)
       }else{
+        await a.waitForSelector('#approve',{timeout:18000})
+        await b.waitForSelector('#verify')
+        assert.equal(await b.isVisible('#link'),false)
+        assert.equal(await a.textContent('#verify'),await b.textContent('#verify'))
+        assert.match(await b.textContent('#verify'),/^\d{6}$/)
+        assert.ok(!(await b.textContent('body')).includes('пример.bin'))
+        assert.equal(await b.isVisible('#save'),false)
+        if(mode==='reject'){
+          await a.click('#deny')
+          await b.getByText('Передача прервана',{exact:false}).waitFor()
+          assert.equal(await b.isVisible('#save'),false)
+          continue
+        }
+        await a.click('#approve')
         await b.getByText('Принять файл').click()
         await b.waitForSelector('#save')
         await a.getByText('Получатель подтвердил',{exact:false}).waitFor()
-        assert.equal(await b.textContent('#mode'),mode==='Relay'?'Relay':'WebRTC')
+        assert.equal(await b.textContent('#mode'),'WebRTC')
         const downloaded=b.waitForEvent('download')
         await b.click('#save')
         const file=await downloaded
@@ -100,5 +117,5 @@ try{
     }
   }
 }catch(e){console.error(e.message);process.exitCode=1}
-finally{await browser?.close();process.exit(process.exitCode||0)}
+finally{await browser?.close();await worker?.stop();process.exit(process.exitCode||0)}
 
