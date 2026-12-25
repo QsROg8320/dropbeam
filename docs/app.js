@@ -145,7 +145,8 @@ function progress(n,total){
   status(Math.floor($('bar').value*100)+'% · '+speed.toFixed(1)+' МиБ/с')
 }
 async function connect(){
-  const block=1048576,transport='HTTPS'
+  const block=15*1024,batch=16
+  const transport='HTTPS'
   $('mode').textContent=transport
   hideInvite()
   $('action').hidden=true
@@ -168,10 +169,11 @@ async function connect(){
   const params=(iv,direction,n)=>({name:'AES-GCM',iv,additionalData:enc.encode([id,transport,direction,n].join('/'))})
   async function write(bytes){
     const iv=crypto.getRandomValues(new Uint8Array(12))
-    const raw=await crypto.subtle.encrypt(params(iv,+receiving,tx++),key,bytes)
+    const seq=tx++
+    const raw=await crypto.subtle.encrypt(params(iv,+receiving,seq),key,bytes)
     const packet=new Uint8Array(12+raw.byteLength)
     packet.set(iv);packet.set(new Uint8Array(raw),12)
-    await session.packet(tx-1,packet.buffer)
+    await session.packet(seq,packet.buffer)
   }
   const control=obj=>write(enc.encode(JSON.stringify(obj)))
   function select(){
@@ -183,6 +185,7 @@ async function connect(){
   function fail(error){
     if(done)return
     log('HTTP_ERROR',step+' '+(error.http||error.name),true)
+    if(error.http===410)return stop('Передача прервана. Сеанс закрыт или истёк. Проверьте журнал отправителя и создайте новый код. [HTTPS 410]')
     stop(error.http===429?'Исчерпан лимит запросов. [HTTP 429]':
       'Передача прервана. Проверьте соединение и ссылку. [HTTPS '+(error.http||error.name)+']')
   }
@@ -203,6 +206,7 @@ async function connect(){
         }
         if(!checking)throw Error()
         if(meta.challenge!==challenge||typeof meta.name!=='string'||!Number.isSafeInteger(meta.size)||meta.size<0||meta.size>limit)throw Error()
+        if(meta.block!==block||meta.batch!==batch)throw Error()
         select()
         mark('ACCEPT','Отправитель подтвердил соединение')
         $('check').hidden=true
@@ -236,7 +240,7 @@ async function connect(){
           $('intro').textContent='Соединение подтверждено. Оставьте вкладку открытой.'
           status('Ждём согласия получателя…')
           watch(300000)
-          try{await control({challenge,name:file.name,size:file.size})}catch(e){fail(e)}
+          try{await control({challenge,name:file.name,size:file.size,block,batch})}catch(e){fail(e)}
         }
       }
       return
@@ -253,13 +257,19 @@ async function connect(){
       mark('TRANSFER','Начата отправка')
       started??=performance.now()
       progress(offset,file.size)
-      const end=Math.min(offset+block,file.size)
+      const end=Math.min(offset+block*batch,file.size)
+      const group=await file.slice(offset,end).arrayBuffer()
+      // Assign sequence numbers synchronously, before encryption can reorder requests.
+      const uploads=[]
       do{
-        await write(await file.slice(offset,Math.min(offset+block,end)).arrayBuffer())
-        offset=Math.min(offset+block,end)
-      }while(offset<end&&!done)
+        const start=uploads.length*block
+        uploads.push(write(group.slice(start,start+block)))
+      }while(uploads.length*block<group.byteLength)
+      await Promise.all(uploads)
+      offset=end
     }else{
       if(!started||bytes.byteLength!==Math.min(block,meta.size-offset))throw Error()
+      if(offset===0||parts.length%32===0)log('BLOCK','read '+(rx-1)+' bytes='+bytes.byteLength)
       parts.push(bytes)
       offset+=bytes.byteLength
       progress(offset,meta.size)
@@ -270,7 +280,7 @@ async function connect(){
         parts=[]
         await control({complete:offset})
         stop('Файл получен и проверен ✓')
-      }else await control({next:offset})
+      }else if(parts.length%batch===0)await control({next:offset})
     }
   }
   try{
@@ -288,7 +298,24 @@ async function connect(){
         continue
       }
       delay=100
-      try{await receive(data)}
+      try{
+        // Poll only the first packet while waiting for the next group.
+        const count=receiving&&started?Math.min(batch,Math.ceil((meta.size-offset)/block)):1
+        const rest=Array.from({length:count-1},(_,i)=>rx+i+1)
+        const packets=await Promise.all(rest.map(async n=>{
+          let wait=100
+          while(!done){
+            const part=await session.packet(n)
+            if(part)return part
+            await new Promise(resolve=>setTimeout(resolve,wait))
+            wait=Math.min(1500,wait*2)
+          }
+        }))
+        for(const part of [data,...packets]){
+          if(done)return
+          await receive(part)
+        }
+      }
       catch(e){
         if(e.name==='OperationError'||e.name==='SyntaxError'||e.message===''){
           log('INVALID_PACKET','packet '+(rx-1),true)
@@ -299,7 +326,7 @@ async function connect(){
   }catch(e){fail(e)}
 }
 async function begin(){
-  log('START','Версия 8')
+  log('START','Версия 10')
   $('reset').hidden=false
   $('action').disabled=true
   status('Подключаемся…')
@@ -307,7 +334,7 @@ async function begin(){
   if(receiving)history.replaceState(null,'',base)
   if(receiving&&!/^[0-9]{2}[2-9A-HJ-NP-Z]{6}$/.test(token))return stop('Неверный код. Попросите новый.')
     try{
-      const {pair}=await import('./pair.js?v=8')
+      const {pair}=await import('./pair.js?v=10')
       session=await pair(endpoint,token,pin=>{
         $('link').value=base+'#'+pin
         $('ticket').hidden=false

@@ -1,7 +1,10 @@
 import {DurableObject} from 'cloudflare:workers'
 
 const credential=/^[a-f0-9-]{36}$/
-const maxPacket=1048576+28
+const batch=16
+const maxPacket=15*1024+28
+const maxBlocks=Math.ceil(256*1024/15)
+const slots=Array.from({length:batch},(_,i)=>'part'+i)
 export class Room extends DurableObject {
   async alarm(){
     const db=this.ctx.storage
@@ -18,7 +21,7 @@ export class Room extends DurableObject {
       if(live)return {error:409}
       // An expired alarm may still be queued. Never inherit old packets.
       const until=Date.now()+180000
-      await Promise.all([db.delete(['check','a','b']),db.put('pair',{a:auth,first:data,until}),db.setAlarm(until)])
+      await Promise.all([db.delete(['check','a','b',...slots]),db.put('pair',{a:auth,first:data,until}),db.setAlarm(until)])
       return {ok:true}
     }
     if(!live)return {error:410}
@@ -41,8 +44,26 @@ export class Room extends DurableObject {
     const own=auth===r.a?'a':auth===r.b?'b':null
     if(!own)return {status:403}
     const side=bytes?own:(own==='a'?'b':'a')
+    // A bounded ring allows out-of-order delivery within one group.
+    // Every slot has its own sequence; duplicate POSTs never replace ciphertext.
+    if(side==='a'&&n>=2){
+      const index=(n-2)%batch
+      const slot=slots[index]
+      const next=r[slot]??(index+2)
+      if(!bytes){
+        if(n===next)return {status:204}
+        if(n!==next-batch)return {status:409}
+        return {status:200,data:await db.get(slot)}
+      }
+      if(n===next-batch)return {status:204}
+      if(n!==next||n>maxBlocks+1||r.aNext!==2)return {status:409}
+      if(bytes.byteLength<28||bytes.byteLength>maxPacket)return {status:413}
+      r[slot]=n+batch
+      await db.put({pair:r,[slot]:bytes})
+      return {status:204}
+    }
     // The sender can approve before the recipient has read the check.
-    // All subsequent data frames require an encrypted acknowledgement.
+    // The receiver acknowledges each verified group.
     const slot=side==='a'&&n===0?'check':side
     const next=r[side+'Next']||0
     if(!bytes){
@@ -51,8 +72,8 @@ export class Room extends DurableObject {
       return {status:200,data:await db.get(slot)}
     }
     if(n===next-1)return {status:204} // Lost response, never overwrite.
-    if(n!==next||n>257)return {status:409}
-    if(bytes.byteLength<28||bytes.byteLength>(side==='a'&&n>=2?maxPacket:4096))return {status:413}
+    if(n!==next||n>Math.ceil(maxBlocks/batch)+1)return {status:409}
+    if(bytes.byteLength<28||bytes.byteLength>4096)return {status:413}
     r[side+'Next']=next+1
     await db.put({pair:r,[slot]:bytes})
     return {status:204}

@@ -14,14 +14,19 @@ export async function pair(endpoint,pin,invite,stage,log){
   const auth=crypto.randomUUID()
   const deadline=Date.now()+180000
   stage('WASM_LOAD')
-  let response=await fetch('./pake.wasm')
-  if(!response.ok)throw Object.assign(Error(),{http:response.status})
-  stage('WASM')
-  let binary=await response.arrayBuffer()
-  if(!WebAssembly.validate(binary)){
-    response=await fetch('./pake.wasm',{cache:'reload'})
-    binary=await response.arrayBuffer()
+  let binary
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const response=await fetch(attempt?'./pake.wasm?retry='+attempt:'./pake.wasm',{cache:attempt?'reload':'default'})
+      if(!response.ok)throw Object.assign(Error(),{http:response.status})
+      binary=await response.arrayBuffer()
+      if(WebAssembly.validate(binary)||attempt===2)break
+    }catch(error){
+      if(attempt===2||error.http&&error.http<500)throw error
+    }
+    log('RETRY','WASM '+(attempt+1),true)
   }
+  stage('WASM')
   const {instance}=await WebAssembly.instantiate(binary,{'./index_bg.js':spake})
   spake.init(instance.exports)
   let room,state,own,other,closed=false
@@ -91,7 +96,10 @@ export async function pair(endpoint,pin,invite,stage,log){
     body.set(enc.encode(auth))
     new DataView(body.buffer).setUint32(36,n)
     if(data)body.set(new Uint8Array(data),40)
+    const label=(data?'send ':'read ')+n
+    if(data&&body.length>4096&&(n===2||n%32===0))log('BLOCK',label+' bytes='+body.length)
     for(let attempt=0;!closed;attempt++){
+      const start=performance.now()
       const controller=new AbortController()
       const timer=setTimeout(()=>controller.abort(),15000)
       try{
@@ -102,8 +110,9 @@ export async function pair(endpoint,pin,invite,stage,log){
         if(!data&&response.status===200)return await response.arrayBuffer()
         throw Object.assign(Error(),{http:response.status})
       }catch(e){
-        if(closed||attempt>=2||e.http&&e.http<500)throw e
-        log('RETRY',(data?'send ':'read ')+n+' '+(e.http||e.name),true)
+        const terminal=closed||attempt>=2||e.http&&e.http<500
+        log(terminal?'REQUEST_FAILED':'RETRY',label+' attempt='+(attempt+1)+' ms='+Math.round(performance.now()-start)+' '+(e.http||e.name),true)
+        if(terminal)throw e
         await new Promise(resolve=>setTimeout(resolve,300*(attempt+1)))
       }finally{clearTimeout(timer)}
     }

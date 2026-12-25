@@ -70,7 +70,7 @@ try{
     await sender.close()
     console.log('Cancel cleanup OK')
   }
-  for(const mode of ['https','retry','tamper','pin','race','reject','scan','wrong','blocked','empty','invalid']){
+  for(const mode of ['limited','outage','https','retry','tamper','pin','race','reject','scan','wrong','blocked','empty','invalid']){
     const a=await browser.newPage()
     let b=await browser.newPage()
     const frames=[]
@@ -83,6 +83,10 @@ try{
       await page.route('**/packet/*',async route=>{
         const body=route.request().postDataBuffer()
         if(body.length>40)frames.push(body.subarray(40))
+        if((mode==='limited'&&body.length>16384)||(mode==='outage'&&body.length>4096)){
+          injected=true
+          return route.abort('connectionreset')
+        }
         if(!injected&&body.length>4096){
           if(mode==='retry'){
             injected=true
@@ -181,6 +185,18 @@ try{
         }
         await a.click('#approve')
         await b.getByText('Принять файл').click()
+        if(mode==='limited'||mode==='outage'){
+          await b.waitForFunction(()=>!document.querySelector('#save').hidden||!document.querySelector('#diagnostics').hidden)
+          if(mode==='outage'){
+            assert.ok(injected)
+            assert.match(await b.inputValue('#logText'),/HTTP_ERROR TRANSFER 410/)
+            assert.match(await a.inputValue('#logText'),/send 2/)
+            assert.ok(!await b.isVisible('#save'))
+            continue
+          }
+          assert.ok(await b.isVisible('#save'),await b.inputValue('#logText'))
+          assert.ok(!injected&&frames.every(frame=>frame.length+40<=16384))
+        }
         if(mode==='tamper'){
           await b.getByText('Ошибка проверки',{exact:false}).waitFor()
           assert.ok(injected&&!await b.isVisible('#save'))
