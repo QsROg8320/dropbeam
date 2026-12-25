@@ -6,14 +6,12 @@ import assert from 'node:assert/strict'
 const live=process.env.PRIVATE_SITE
 const url=live||'https://127.0.0.1:8792/'
 if(live)assert.equal(url,'https://dropbeam-private.qsrog8320.workers.dev/')
-const password=live?process.env.ACCESS_PASSWORD:randomBytes(24).toString('hex')
-assert.ok(password)
 let worker,sender,recipient
 try{
   if(!live){
     const {unstable_dev}=await import('wrangler')
     worker=await unstable_dev('private.js',{config:'wrangler.private.jsonc',local:true,
-      port:8792,localProtocol:'https',vars:{ACCESS_PASSWORD:password}})
+      port:8792,localProtocol:'https'})
   }
   sender=await chromium.launch({channel:'chrome'})
   recipient=await chromium.launch({channel:'chrome'})
@@ -21,15 +19,14 @@ try{
   const guest=await sender.newContext(options)
   for(const path of ['','app.js','pake.wasm','index.html','pair.js','qr.js','pake.js']){
     const response=await guest.request.get(url+path)
-    assert.equal(response.status(),401,path+' unauthenticated '+response.status())
+    assert.equal(response.headers()['www-authenticate'],undefined)
+    assert.equal(response.status(),200,path+' unauthenticated '+response.status())
   }
   for(const path of ['','packet/01']){
-    assert.equal((await guest.request.post(url+path)).status(),401)
+    assert.equal((await guest.request.post(url+path)).status(),403)
   }
-  assert.equal((await guest.request.get(url,{headers:{Authorization:'Basic '+Buffer.from('dropbeam:wrong').toString('base64')}})).status(),401)
-  console.log('All private routes denied to guests')
-  const auth={...options,httpCredentials:{username:'dropbeam',password,origin:new URL(url).origin}}
-  const a=await sender.newPage(auth),b=await recipient.newPage(auth)
+  console.log('Public assets OK, requests without Origin denied')
+  const a=await sender.newPage(options),b=await recipient.newPage(options)
   for(const page of [a,b]){
     await page.addInitScript(()=>{window.RTCPeerConnection=window.WebSocket=undefined})
     page.on('console',m=>{if(m.text().startsWith('[Dropbeam]'))console.log(m.text())})
