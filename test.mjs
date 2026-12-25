@@ -11,102 +11,28 @@ try{
   if(!process.env.SITE){
     const {unstable_dev}=await import('wrangler')
     worker=await unstable_dev('worker.js',{env:'local',port:8790,local:true})
-    const regressions=[]
-    for(const scenario of ['old-html','missing-text','normal','late']){
-      const s=await browser.newPage(),r=await browser.newPage()
-      const errors=[],events=[]
-      r.on('pageerror',e=>errors.push(e.message))
-      r.on('console',m=>{if(m.text().startsWith('[Dropbeam]'))events.push(m.text())})
-      await r.addInitScript(scenario=>{
-        // Exercise terminal RTC failure when the browser also lacks WebSocket.
-        window.WebSocket=undefined
-        const timer=window.setTimeout
-        window.setTimeout=(fn,ms,...args)=>{
-          if(ms===40000)window.testTimeout=fn
-          return timer(fn,ms,...args)
-        }
-        window.RTCPeerConnection=class {
-          constructor(){
-            window.testRTC=this
-            this.connectionState='connecting'
-            this.iceConnectionState='checking'
-            this.iceGatheringState='gathering'
-            this.localDescription={type:'answer',sdp:'a=candidate:1 1 udp 1 192.0.2.1 1234 typ host\r\n'}
-          }
-          setRemoteDescription(){}
-          setLocalDescription(){
-            this.onicecandidateerror({errorCode:701,url:'stun:stun.l.google.com:19302'})
-            this.onicecandidate({candidate:{type:'host'}})
-            timer(()=>{
-              if(scenario==='late'){
-                this.localDescription.sdp+='a=candidate:2 1 udp 2 192.0.2.2 4567 typ srflx\r\n'
-                this.onicecandidate({candidate:{type:'srflx'}})
-              }
-              this.iceGatheringState='complete'
-              this.onicegatheringstatechange?.()
-            },scenario==='late'?4500:10)
-          }
-          close(){this.closed=true}
-        }
-      },scenario)
-      await s.goto(url)
-      await s.setInputFiles('#pick',{name:'case.bin',mimeType:'application/octet-stream',buffer:randomBytes(1)})
-      await s.waitForSelector('#link')
-      const connected=r.waitForEvent('console',{predicate:m=>m.text().includes('receiver ICE_CONNECT'),timeout:15000})
-      await r.goto(await s.inputValue('#link'))
-      await connected
-      await r.evaluate(scenario=>{
-        if(scenario==='old-html')document.querySelector('#diagnostics').remove()
-        if(scenario==='missing-text')document.querySelector('#logText').remove()
-        testRTC.connectionState='failed'
-        setTimeout(()=>testRTC.onconnectionstatechange(),0)
-        setTimeout(()=>window.testTimeout(),20)
-      },scenario)
-      await r.waitForFunction(()=>window.testRTC.closed===true,null,{timeout:1200}).catch(()=>{})
-      const result=await r.innerText('#status')
-      if(errors.length||!result.includes('RTC_FAILED')||!await r.evaluate(()=>!!testRTC.closed)||events.filter(x=>x.includes(' END ')).length!==1)
-        regressions.push([scenario,errors,result])
-      if(!await r.isVisible('#diagnostics')||!(await r.inputValue('#logText')).includes('RTC_FAILED'))regressions.push('missing final journal')
-      if(scenario==='late'&&!events.some(x=>x.includes('answer candidates=2 types=host,srflx')))regressions.push('late candidate lost')
-      if(scenario!=='late'&&!result.includes('STUN'))regressions.push('no host-only explanation')
-      await s.close();await r.close()
+    // A usable HTTP path must suffice even if both streaming transports fail.
+    for(const fault of ['failed','absent','old-html','missing-text']){
+      const a=await browser.newPage(), b=await browser.newPage()
+      for(const page of [a,b]){
+        await page.addInitScript(fault=>{
+          window.RTCPeerConnection=fault==='absent'?undefined:class {constructor(){throw Error('RTC_FAILED')}}
+          window.WebSocket=fault==='absent'?undefined:class {constructor(){throw Error('WSS_UNAVAILABLE')}}
+        },fault)
+      }
+      await a.goto(url)
+      await a.setInputFiles('#pick',{name:'private-probe.bin',mimeType:'application/octet-stream',buffer:randomBytes(8)})
+      await a.waitForSelector('#link')
+      await b.goto(await a.inputValue('#link'))
+      if(fault==='old-html')await b.locator('#diagnostics').evaluate(e=>e.remove())
+      if(fault==='missing-text')await b.locator('#logText').evaluate(e=>e.remove())
+      await b.waitForSelector('#verify',{timeout:6000}).catch(()=>{})
+      assert.ok(await b.isVisible('#verify'),await b.innerText('#status'))
+      await a.click('#deny')
+      await b.waitForSelector('#diagnostics')
+      assert.match(await b.inputValue('#logText'),/END/)
+      await a.close();await b.close()
     }
-    assert.deepEqual(regressions,[])
-  }
-  if(!process.env.SITE){
-    // A real recipient joins but the answer never reaches the sender.
-    const stuck=await browser.newPage(), entered=await browser.newPage()
-    const logs=[]
-    for(const p of [stuck,entered]){
-      p.on('console',m=>{if(m.text().startsWith('[Dropbeam]'))logs.push(m.text())})
-      await p.addInitScript(()=>{
-        const original=window.setTimeout
-        window.setTimeout=(fn,ms,...args)=>{
-          if(ms===40000)window.expireConnection=fn
-          return original(fn,ms,...args)
-        }
-      })
-    }
-    await entered.route('http://127.0.0.1:8790/**',r=>r.request().postDataJSON().op==='answer'?
-      r.fulfill({status:200,headers:{'Access-Control-Allow-Origin':'*'},json:{ok:true}}):r.continue())
-    await stuck.goto(url)
-    await stuck.setInputFiles('#pick',{name:'private-probe.bin',mimeType:'application/octet-stream',buffer:randomBytes(10)})
-    await stuck.waitForSelector('#link')
-    const invitation=await stuck.inputValue('#link')
-    const answer=entered.waitForResponse(r=>r.request().postDataJSON()?.op==='answer')
-    await entered.goto(invitation)
-    await answer
-    await entered.waitForFunction(()=>window.expireConnection!==undefined)
-    for(const p of [stuck,entered])await p.evaluate(()=>window.expireConnection())
-    const statuses=await Promise.all([stuck,entered].map(p=>p.innerText('#status')))
-    console.log('Timeout regression',statuses)
-    assert.match(statuses[0],/WAIT_ANSWER/)
-    assert.match(statuses[1],/ICE_CONNECT/)
-    assert.ok(logs.some(l=>l.includes('sender')&&l.includes('WAIT_ANSWER')&&l.includes('TIMEOUT')))
-    assert.ok(logs.some(l=>l.includes('receiver')&&l.includes('ICE_CONNECT')&&l.includes('TIMEOUT')))
-    assert.ok(!logs.some(l=>l.includes(invitation.split('#')[1])||/private-probe|candidate:|ice-pwd|[0-9a-f]{8}-[0-9a-f]{4}-|\d+\.\d+\.\d+\.\d+/i.test(l)))
-    await stuck.close()
-    await entered.close()
     const failures=[]
     for(const [fault,expected] of [['html','SIGNAL_FORMAT'],['limit','HTTP 429'],['wasm','WASM'],['network','SIGNAL_NETWORK'],['qr','QR_UNAVAILABLE'],['timeoutAPI','Код для получателя']]){
       const p=await browser.newPage()
@@ -144,23 +70,33 @@ try{
     await sender.close()
     console.log('Cancel cleanup OK')
   }
-  for(const mode of process.env.SITE?['relay','pin','scan','race']:['relay','noRTC','relayReject','relayEmpty','pin','race','reject','scan','wrong','blocked','empty','invalid']){
-    const viaSocket=mode.startsWith('relay')||mode==='noRTC'
+  for(const mode of ['https','retry','tamper','pin','race','reject','scan','wrong','blocked','empty','invalid']){
     const a=await browser.newPage()
     let b=await browser.newPage()
     const frames=[]
-    for(const page of [a,b]){
-      if(viaSocket){
-        page.on('websocket',ws=>ws.on('framesent',e=>{if(Buffer.isBuffer(e.payload))frames.push(e.payload)}))
-        await page.addInitScript(mode=>{
-          if(mode==='noRTC'){window.RTCPeerConnection=undefined;return}
-          // Gather real SDP, but make a direct connection impossible on both sides.
-          const set=RTCPeerConnection.prototype.setRemoteDescription
-          RTCPeerConnection.prototype.setRemoteDescription=function(desc){
-            return set.call(this,{...desc,sdp:desc.sdp.replace(/^a=(candidate:.*|end-of-candidates)\r?\n/gm,'')})
+    let injected=false
+    async function instrument(page){
+      await page.addInitScript(()=>{
+        window.RTCPeerConnection=undefined
+        window.WebSocket=undefined
+      })
+      await page.route('**/packet/*',async route=>{
+        const body=route.request().postDataBuffer()
+        if(body.length>40)frames.push(body.subarray(40))
+        if(!injected&&body.length>4096){
+          if(mode==='retry'){
+            injected=true
+            await route.fetch()
+            return route.abort()
           }
-        },mode)
-      }
+          if(mode==='tamper'){
+            injected=true
+            body[50]^=1
+            return route.continue({postData:body})
+          }
+        }
+        return route.continue()
+      })
       page.setDefaultTimeout(24000)
       if(mode==='blocked'){
         await page.routeWebSocket(/peerjs\.com/,socket=>socket.close())
@@ -169,11 +105,12 @@ try{
       page.on('pageerror',e=>console.error(e.message))
       page.on('console',m=>{if(m.type()==='error')console.log(m.text().split('#')[0])})
     }
-    const bytes=randomBytes(mode==='empty'||mode==='relayEmpty'?0:1048579)
+    await Promise.all([instrument(a),instrument(b)])
+    const bytes=randomBytes(mode==='empty'?0:1048579)
     if(mode==='invalid')await b.addInitScript(()=>{
       const original=crypto.subtle.encrypt.bind(crypto.subtle)
       crypto.subtle.encrypt=async(params,key,data)=>{
-        if(new TextDecoder().decode(params.additionalData).includes('/WebRTC/'))
+        if(new TextDecoder().decode(params.additionalData).includes('/HTTPS/'))
           key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt'])
         return original(params,key,data)
       }
@@ -203,6 +140,7 @@ try{
         await b.click('#join button')
       }else if(mode==='race'){
         const c=await browser.newPage()
+        await instrument(c)
         await Promise.all([b.goto(link),c.goto(link)])
         const winner=await Promise.race([b,c].map(async p=>{await p.waitForSelector('#verify');return p}))
         const loser=winner===b?c:b
@@ -212,7 +150,7 @@ try{
         b=winner
       }else await b.goto(scan.data)
       if(mode==='wrong'){
-        await b.getByText('Код не подошёл',{exact:false}).waitFor()
+        await a.getByText('Код не подошёл',{exact:false}).waitFor()
         assert.equal(await b.isVisible('#save'),false)
         continue
       }
@@ -227,7 +165,7 @@ try{
         assert.match(await b.textContent('#verify'),/^\d{6}$/)
         assert.ok(!(await b.textContent('body')).includes('пример.bin'))
         assert.equal(await b.isVisible('#save'),false)
-        if(mode==='relay'){
+        if(mode==='https'){
           const third=await browser.newPage()
           await third.goto(link)
           await third.getByText('Код не подошёл',{exact:false}).waitFor()
@@ -235,7 +173,7 @@ try{
           await third.close()
           assert.ok(frames.every(f=>f.length<4096))
         }
-        if(mode==='reject'||mode==='relayReject'){
+        if(mode==='reject'){
           await a.click('#deny')
           await b.getByText('Передача прервана',{exact:false}).waitFor()
           assert.equal(await b.isVisible('#save'),false)
@@ -243,15 +181,21 @@ try{
         }
         await a.click('#approve')
         await b.getByText('Принять файл').click()
+        if(mode==='tamper'){
+          await b.getByText('Ошибка проверки',{exact:false}).waitFor()
+          assert.ok(injected&&!await b.isVisible('#save'))
+          continue
+        }
         await b.waitForSelector('#save')
         await a.getByText('Получатель подтвердил',{exact:false}).waitFor()
         const journal=await a.inputValue('#logText')
-        for(const event of ['WAIT_JOIN',viaSocket?'RELAY_READY':'WAIT_ANSWER','CHANNEL_OPEN','VERIFY','TRANSFER','END'])
+        if(mode==='retry')assert.ok(injected&&journal.includes('RETRY'))
+        for(const event of ['WAIT_JOIN','CHANNEL_OPEN','VERIFY','TRANSFER','END'])
           assert.ok(journal.includes(event),'Missing journal entry '+event)
         assert.ok(!journal.includes('пример.bin')&&!journal.includes(link.split('#')[1]))
         assert.ok(await a.isVisible('#diagnostics'))
-        assert.equal(await b.textContent('#mode'),viaSocket?'WSS · Cloudflare':'WebRTC')
-        if(viaSocket){
+        assert.equal(await b.textContent('#mode'),'HTTPS')
+        {
           assert.ok(frames.length>=5)
           assert.ok(frames.every(f=>!f.includes('пример.bin')&&(!bytes.length||!f.includes(bytes.subarray(0,64)))))
         }
@@ -280,4 +224,3 @@ try{
   }
 }catch(e){console.error(e.message);process.exitCode=1}
 finally{await browser?.close();await worker?.stop();process.exit(process.exitCode||0)}
-

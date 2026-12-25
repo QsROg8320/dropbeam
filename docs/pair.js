@@ -24,16 +24,15 @@ export async function pair(endpoint,pin,invite,stage,log){
   }
   const {instance}=await WebAssembly.instantiate(binary,{'./index_bg.js':spake})
   spake.init(instance.exports)
-  let room,state,own,other,closed=false,enabled=false
-  const relay=typeof WebSocket==='function'
+  let room,state,own,other,closed=false
   async function request(op,data){
-    if(Date.now()>deadline||closed)throw Error('expired')
+    if((op!=='cancel'&&Date.now()>deadline)||closed)throw Error('expired')
     if(op!=='cancel')stage('SIGNAL_NETWORK',op)
     const controller=new AbortController()
     const timeout=setTimeout(()=>controller.abort(),15000)
     let r
     try{
-      r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data,relay}),cache:'no-store',
+      r=await fetch(endpoint,{method:'POST',body:JSON.stringify({op,auth,room,data}),cache:'no-store',
         keepalive:op==='cancel',signal:controller.signal})
     }finally{clearTimeout(timeout)}
     if(!r.ok)log('HTTP',op+' '+r.status,true)
@@ -41,10 +40,8 @@ export async function pair(endpoint,pin,invite,stage,log){
     if(!r.ok)throw Object.assign(Error(),{http:r.status})
     if(op!=='cancel')stage('SIGNAL_FORMAT',op)
     const result=await r.json()
-    if(!result||(['create','cancel','offer','answer'].includes(op)?result.ok!==true:typeof result.data!=='string'))throw Error()
+    if(!result||(['create','cancel'].includes(op)?result.ok!==true:typeof result.data!=='string'))throw Error()
     if(result.ok||result.data)log('HTTP',op+' '+r.status+' OK')
-    if((op==='join'||op==='share')&&result.data)enabled=relay&&result.relay===true
-    if(op==='readAnswer'&&result.data&&!enabled)closed=true
     return result
   }
   async function wait(op){
@@ -88,8 +85,29 @@ export async function pair(endpoint,pin,invite,stage,log){
   const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt'])
   const check=await crypto.subtle.deriveBits({name:'HKDF',hash:'SHA-256',salt:enc.encode('dropbeam-v3'),info:enc.encode('verify/'+room)},root,64)
   const verify=String(new DataView(check).getBigUint64(0)%1000000n).padStart(6,'0')
-  function openSocket(){
-    return new WebSocket(endpoint.replace(/^http/,'ws')+'relay/'+room,['dropbeam-v1',auth])
+  async function packet(n,data){
+    // UUID and big-endian sequence stay in the POST body, never in URLs.
+    const body=new Uint8Array(40+(data?.byteLength||0))
+    body.set(enc.encode(auth))
+    new DataView(body.buffer).setUint32(36,n)
+    if(data)body.set(new Uint8Array(data),40)
+    for(let attempt=0;!closed;attempt++){
+      const controller=new AbortController()
+      const timer=setTimeout(()=>controller.abort(),15000)
+      try{
+        const response=await fetch(endpoint+'packet/'+room,{
+          method:'POST',body,cache:'no-store',redirect:'error',signal:controller.signal
+        })
+        if(response.status===204)return null
+        if(!data&&response.status===200)return await response.arrayBuffer()
+        throw Object.assign(Error(),{http:response.status})
+      }catch(e){
+        if(closed||attempt>=2||e.http&&e.http<500)throw e
+        log('RETRY',(data?'send ':'read ')+n+' '+(e.http||e.name),true)
+        await new Promise(resolve=>setTimeout(resolve,300*(attempt+1)))
+      }finally{clearTimeout(timer)}
+    }
+    throw Error('closed')
   }
-  return {key,room,request,wait,cancel,verify,openSocket:enabled?openSocket:null,consume:()=>{closed=true}}
+  return {key,room,cancel,verify,packet}
 }

@@ -1,16 +1,15 @@
 const $ = id => document.getElementById(id)
 const base = location.origin + location.pathname
 const token=location.hash.slice(1)
-let pc,ws,backupTimer,chosen=''
 const receiving = !!token
 const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
-const endpoint=local?'http://127.0.0.1:8790/':'https://dropbeam-pair.qsrog8320.workers.dev/'
+const endpoint=local&&location.protocol==='http:'?'http://127.0.0.1:8790/':location.origin+'/'
 let session
 const enc = new TextEncoder(), dec = new TextDecoder()
 const limit = 256*1024*1024
 let id,key,file,active,timer,started,done=false,ready=false
 const status = s => $('status').textContent=s
-let phase='MODULE',operation='',step='START',dcState='none'
+let phase='MODULE',operation='',step='START'
 const logStart=performance.now(),lines=[]
 function log(event,detail='',warn=false){
   if(done)return
@@ -21,16 +20,10 @@ function log(event,detail='',warn=false){
   if(warn)console.warn(line)
   else console.info(line)
 }
-const states=()=>pc?'ICE='+pc.iceConnectionState+' gathering='+pc.iceGatheringState+' RTC='+pc.connectionState+' data='+dcState:'WebRTC ещё не запущен'
 const waits={
-  RELAY:'Не удалось подключить оба устройства через WebSocket. Проверьте доступность Cloudflare в обеих сетях.',
   START:'Не удалось начать обмен с сервисом подключения.',
   WAIT_JOIN:'Вход получателя не подтверждён. Проверьте код на втором устройстве.',
   KEY:'Не завершилось согласование ключа.',
-  GATHER:'Браузер не завершил сбор сетевых адресов.',
-  WAIT_OFFER:'Код принят, но от отправителя не пришли параметры WebRTC.',
-  WAIT_ANSWER:'Получатель вошёл, но его ответ WebRTC не получен. Проверьте журнал получателя.',
-  ICE_CONNECT:'Параметры WebRTC обменяны, но прямой канал не открылся. Проверьте доступность WebRTC в обеих сетях.',
   HANDSHAKE:'Канал открыт, но проверка защищённого соединения не завершилась.',
   VERIFY:'Отправитель не подтвердил проверочное число вовремя.',
   ACCEPT:'Получатель не подтвердил приём файла вовремя.',
@@ -51,7 +44,7 @@ function stage(next,op=''){
 }
 function timeout(){
   if(done)return
-  log('TIMEOUT',step+' '+phase+' '+operation+' '+states(),true)
+  log('TIMEOUT',step+' '+phase+' '+operation,true)
   stop(waits[step]+' ['+step+']')
 }
 function report(error){
@@ -61,19 +54,17 @@ function report(error){
   const messages={
     MODULE:'Не удалось загрузить модуль подключения. Обновите страницу.',
     CRYPTO:'В браузере недоступна Web Crypto. Откройте сайт по HTTPS в актуальном браузере.',
-    WASM_LOAD:'Не удалось загрузить pake.wasm с GitHub Pages.',
+    WASM_LOAD:'Не удалось загрузить pake.wasm.',
     WASM:'Не удалось запустить WebAssembly. Проверьте поддержку WebAssembly в браузере.',
     SPAKE2:'Не удалось создать ключи SPAKE2. Обновите страницу.',
     BUSY:'Все выбранные комнаты заняты. Повторите попытку через минуту.',
     KEY:'Не удалось согласовать ключ. Создайте новый код.',
-    SIGNAL_NETWORK:error.name==='AbortError'?'Cloudflare не ответил за 15 секунд.':'Браузер не получил доступ к dropbeam-pair.qsrog8320.workers.dev. Проверьте доступность сервиса.',
+    SIGNAL_NETWORK:error.name==='AbortError'?'Cloudflare не ответил за 15 секунд.':'Браузер не получил доступ к сервису передачи. Проверьте доступность сервиса.',
     SIGNAL_FORMAT:'Сервис подключения вернул неожиданный ответ вместо данных сеанса.',
-    WEBRTC:'Не удалось запустить WebRTC. Проверьте поддержку браузера.',
-    SDP:'Код не подошёл или параметры соединения повреждены. Запросите новый код.'
   }
   const http={429:'Слишком много подключений. Подождите минуту.',410:'Код не подошёл или истёк. Запросите новый код.',403:operation==='join'?'Код не подошёл или уже занят. Запросите новый код.':'Доступ к сервису подключения отклонён.'}
   const message=error.http?(http[error.http]||'Сервер отклонил запрос. Повторите попытку позже.'):messages[phase]
-  log('ERROR',step+' '+label+' '+states(),true)
+  log('ERROR',step+' '+label,true)
   stop((message||'Не удалось начать передачу.')+' ['+label+']')
 }
 const show = (name,size) => {
@@ -93,12 +84,9 @@ function stop(message){
   log('END',step+' '+message)
   done=true
   clearTimeout(timer)
-  clearTimeout(backupTimer)
   status(message)
   $('check').hidden=true
   session?.cancel()
-  ws?.close()
-  pc?.close()
   hideInvite()
   $('action').hidden=$('link').hidden=true
   $('reset').hidden=false
@@ -156,10 +144,13 @@ function progress(n,total){
   const speed=n/Math.max(1,performance.now()-started)*1000/1048576
   status(Math.floor($('bar').value*100)+'% · '+speed.toFixed(1)+' МиБ/с')
 }
-function channel(transport,send,onData,onClose){
-  if(done||active)return
-  const block=transport==='WSS'?262144:12288
-  const batch=transport==='WSS'?4:32
+async function connect(){
+  const block=1048576,transport='HTTPS'
+  $('mode').textContent=transport
+  hideInvite()
+  $('action').hidden=true
+  watch(40000)
+  log('CHANNEL_OPEN',transport)
   mark('HANDSHAKE','Канал данных открыт')
   let approved=false,checking=false
   function verify(number){
@@ -173,25 +164,28 @@ function channel(transport,send,onData,onClose){
     status(receiving?'Ждём разрешения отправителя.':'Если получатель не подтвердил число, отклоните запрос.')
     watch(180000)
   }
-  let verified=false,tx=0,rx=0,offset=0,meta,parts=[],chain=Promise.resolve(),challenge
+  let tx=0,rx=0,offset=0,meta,parts=[],challenge
   const params=(iv,direction,n)=>({name:'AES-GCM',iv,additionalData:enc.encode([id,transport,direction,n].join('/'))})
   async function write(bytes){
     const iv=crypto.getRandomValues(new Uint8Array(12))
     const raw=await crypto.subtle.encrypt(params(iv,+receiving,tx++),key,bytes)
     const packet=new Uint8Array(12+raw.byteLength)
     packet.set(iv);packet.set(new Uint8Array(raw),12)
-    send(packet.buffer)
+    await session.packet(tx-1,packet.buffer)
   }
   const control=obj=>write(enc.encode(JSON.stringify(obj)))
   function select(){
     active=write
-    $('mode').textContent=transport==='WSS'?'WSS · Cloudflare':transport
     $('action').hidden=$('link').hidden=true
     hideInvite()
     watch(300000)
   }
-  const fail=()=>{if(active===write||!active)stop('Передача прервана. Проверьте соединение и ссылку.')}
-  onClose(()=>{if(active===write||checking){if(verified)stop('Файл получен и проверен ✓');else fail()}})
+  function fail(error){
+    if(done)return
+    log('HTTP_ERROR',step+' '+(error.http||error.name),true)
+    stop(error.http===429?'Исчерпан лимит запросов. [HTTP 429]':
+      'Передача прервана. Проверьте соединение и ссылку. [HTTPS '+(error.http||error.name)+']')
+  }
   async function receive(data){
     if(done||(active&&active!==write))return
     const packet=new Uint8Array(data)
@@ -242,7 +236,7 @@ function channel(transport,send,onData,onClose){
           $('intro').textContent='Соединение подтверждено. Оставьте вкладку открытой.'
           status('Ждём согласия получателя…')
           watch(300000)
-          try{await control({challenge,name:file.name,size:file.size})}catch{fail()}
+          try{await control({challenge,name:file.name,size:file.size})}catch(e){fail(e)}
         }
       }
       return
@@ -259,7 +253,7 @@ function channel(transport,send,onData,onClose){
       mark('TRANSFER','Начата отправка')
       started??=performance.now()
       progress(offset,file.size)
-      const end=Math.min(offset+block*batch,file.size)
+      const end=Math.min(offset+block,file.size)
       do{
         await write(await file.slice(offset,Math.min(offset+block,end)).arrayBuffer())
         offset=Math.min(offset+block,end)
@@ -274,183 +268,38 @@ function channel(transport,send,onData,onClose){
         $('save').download=meta.name.replace(/[\\/\x00-\x1f\u202a-\u202e]/g,'_')
         $('save').hidden=false
         parts=[]
-        verified=true
         await control({complete:offset})
-        status('Файл получен и проверен ✓')
-        setTimeout(()=>stop('Файл получен и проверен ✓'),800)
-      }else if(parts.length%batch===0)await control({next:offset})
+        stop('Файл получен и проверен ✓')
+      }else await control({next:offset})
     }
   }
-  onData(data=>{chain=chain.then(()=>receive(data)).catch(()=>stop('Ошибка проверки данных. Передача остановлена.'))})
-  if(receiving){
-    challenge=crypto.randomUUID()
-    control({hello:challenge}).catch(fail)
-  }
-}
-function useRelay(reason){
-  if(done||chosen||ws)return
-  if(!session.openSocket)return stop(reason)
-  clearTimeout(backupTimer)
-  mark('RELAY',reason)
-  status('Прямой канал недоступен. Подключаем зашифрованную передачу через Cloudflare…')
-  watch(42000)
-  const unavailable=()=>stop('Не удалось открыть резервный WebSocket Cloudflare. [WSS_UNAVAILABLE]')
-  try{ws=session.openSocket()}catch{return unavailable()}
-  ws.binaryType='arraybuffer'
-  ws.onopen=()=>log('RELAY_OPEN','Ждём второе устройство')
-  ws.onerror=()=>log('RELAY_ERROR','WebSocket',true)
-  ws.onclose=e=>{
-    if(done||chosen==='WebRTC')return
-    log('RELAY_CLOSE','code='+e.code,true)
-    unavailable()
-  }
-  ws.onmessage=e=>{
-    if(done||chosen)return
-    if(e.data!=='ready')return unavailable()
-    chosen='WSS'
-    session.consume()
-    pc?.close()
-    $('mode').textContent='WSS · Cloudflare'
-    log('RELAY_READY','Оба участника подключены')
-    log('CHANNEL_OPEN','WSS')
-    watch(40000)
-    channel('WSS',data=>ws.send(data),f=>ws.onmessage=e=>f(e.data),f=>ws.onclose=e=>{
-      log('RELAY_CLOSE','code='+e.code)
-      if(!active&&step==='HANDSHAKE')return unavailable()
-      f()
-    })
-  }
-}
-function planRelay(ms){
-  if(done||chosen||ws||!session.openSocket)return
-  clearTimeout(backupTimer)
-  backupTimer=setTimeout(()=>useRelay('Нет прямого соединения · '+step),ms)
-}
-async function connect(pairing){
-  stage('WEBRTC')
-  hideInvite()
-  $('action').hidden=true
-  watch(40000)
-  status("Подключение…")
-  planRelay(27000)
-  try{pc=new RTCPeerConnection({iceServers:local?[]:[
-    {urls:'stun:stun.cloudflare.com:3478'},
-    {urls:'stun:stun.l.google.com:19302'}
-  ]})}catch{return useRelay('Браузер не запустил WebRTC. [WEBRTC]')}
-  let unreachable=false,hostOnly=false
-  const candidateTypes=sdp=>[...new Set([...sdp.matchAll(/^a=candidate:.*? typ (host|srflx|prflx|relay)\b/gm)].map(m=>m[1]))]
-  pc.oniceconnectionstatechange=()=>log('ICE',states())
-  pc.onicecandidateerror=e=>{
-    if(e.errorCode===701)unreachable=true
-    const service=e.url?.startsWith('stun:stun.cloudflare.com')?'Cloudflare':e.url?.startsWith('stun:stun.l.google.com')?'Google':'STUN'
-    log('ICE_ERROR',service+' code='+Number(e.errorCode)+' '+states(),true)
-  }
-  pc.onicecandidate=e=>{if(e.candidate)log('CANDIDATE',e.candidate.type||'unknown')}
-  pc.onsignalingstatechange=()=>log('SIGNALING',pc.signalingState)
-  const attach=dc=>{
-    dc.binaryType='arraybuffer'
-    dcState=dc.readyState
-    dc.onerror=()=>log('CHANNEL_ERROR',states(),true)
-    dc.onopen=()=>{
-      if(done||chosen)return
-      chosen='WebRTC'
-      clearTimeout(backupTimer)
-      ws?.close()
-      if(session.openSocket)session.cancel()
-      dcState=dc.readyState
-      log('CHANNEL_OPEN',states())
-      channel('WebRTC',b=>dc.send(b),f=>dc.onmessage=e=>f(e.data),f=>dc.onclose=()=>{
-        dcState=dc.readyState
-        log('CHANNEL_CLOSE',states())
-        f()
-      })
-    }
-  }
-  pc.onconnectionstatechange=()=>{
-    log('RTC',states())
-    if(pc.connectionState==='failed'&&chosen!=='WSS'){
-      const reason=hostOnly&&unreachable&&dcState!=='open'?
-        'STUN недоступен (701). Переданы только локальные адреса. Прямое соединение не установлено.':
-        'WebRTC не установил прямое соединение или потерял связь.'
-      const message=reason+' [RTC_FAILED · '+step+']'
-      if(chosen)stop(message)
-      else useRelay(message)
-    }
-  }
-  const auth=(iv,type)=>({name:'AES-GCM',iv,additionalData:enc.encode('manual/'+id+'/'+type)})
-  async function apply(code,type){
-    stage('SDP')
-    if(!code||code.length>24000)throw Error()
-    const bytes=Uint8Array.from(atob(code.trim().replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0))
-    const packed=await crypto.subtle.decrypt(auth(bytes.slice(0,12),type),key,bytes.slice(12))
-    const stream=new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))
-    const reader=stream.getReader()
-    let sdp=''
-    for(;;){
-      const chunk=await reader.read()
-      if(chunk.done)break
-      sdp+=dec.decode(chunk.value)
-      if(sdp.length>64000){await reader.cancel();throw Error()}
-    }
-    stage('WEBRTC')
-    await pc.setRemoteDescription({type,sdp})
-    log('REMOTE',type+' принят · '+candidateTypes(sdp).join(','))
-  }
-  if(receiving){
-    pc.ondatachannel=e=>attach(e.channel)
-    mark('WAIT_OFFER','Вход подтверждён, ждём предложение')
-    const offer=await pairing.wait('readOffer')
-    if(chosen||done)return
-    await apply(offer,'offer')
-  }else attach(pc.createDataChannel('file'))
-  mark('GATHER','Сбор адресов WebRTC')
-  await pc.setLocalDescription()
-  if(pc.iceGatheringState!=='complete')await new Promise(resolve=>{
-    // SDP is exchanged once. Allow slow STUN responses before sending host-only SDP.
-    const finish=()=>{
-      clearTimeout(limitTimer)
-      clearTimeout(earlyTimer)
-      pc.onicegatheringstatechange=null
-      resolve()
-    }
-    const earlyTimer=setTimeout(()=>{
-      if(candidateTypes(pc.localDescription?.sdp||'').some(kind=>kind!=='host'))finish()
-      else log('ICE_GATHER_WAIT','Пока нет внешнего адреса. Ждём STUN до 12 секунд.')
-    },4000)
-    const limitTimer=setTimeout(()=>{log('ICE_GATHER_LIMIT',states(),true);finish()},12000)
-    pc.onicegatheringstatechange=()=>{
-      if(pc.iceGatheringState==='complete')finish()
-    }
-  })
-  if(done||chosen)return
-  const {type,sdp}=pc.localDescription
-  const types=candidateTypes(sdp)
-  hostOnly=types.length===1&&types[0]==='host'
-  log('LOCAL',type+' candidates='+(sdp.match(/^a=candidate:/gm)||[]).length+' types='+types.join(',')+' '+states())
-  if(!sdp.includes('a=candidate:'))return useRelay('Браузер не предоставил адрес для прямого соединения.')
-  const stream=new Blob([sdp]).stream().pipeThrough(new CompressionStream('gzip'))
-  const iv=crypto.getRandomValues(new Uint8Array(12))
-  const bytes=await crypto.subtle.encrypt(auth(iv,type),key,await new Response(stream).arrayBuffer())
-  const code=btoa(String.fromCharCode(...iv,...new Uint8Array(bytes))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
-  {
+  try{
     if(receiving){
-      await pairing.request('answer',code)
-      if(step==='GATHER')mark('ICE_CONNECT','Ответ отправлен, ждём канал WebRTC')
+      challenge=crypto.randomUUID()
+      await control({hello:challenge})
     }
-    else{
-      await pairing.request('offer',code)
-      mark('WAIT_ANSWER','Предложение отправлено, ждём ответ')
-      const answer=await pairing.wait('readAnswer')
-      if(chosen||done)return
-      await apply(answer,'answer')
-      if(step==='WAIT_ANSWER')mark('ICE_CONNECT','Ответ получен, ждём канал WebRTC')
+    let delay=100
+    while(!done){
+      const data=await session.packet(rx)
+      if(done)return
+      if(!data){
+        await new Promise(resolve=>setTimeout(resolve,delay))
+        delay=Math.min(1500,delay*2)
+        continue
+      }
+      delay=100
+      try{await receive(data)}
+      catch(e){
+        if(e.name==='OperationError'||e.name==='SyntaxError'||e.message===''){
+          log('INVALID_PACKET','packet '+(rx-1),true)
+          stop('Ошибка проверки данных. Код не подошёл или пакет повреждён.')
+        }else fail(e)
+      }
     }
-    planRelay(8000)
-    return
-  }
- }
+  }catch(e){fail(e)}
+}
 async function begin(){
-  log('START','Версия 7')
+  log('START','Версия 8')
   $('reset').hidden=false
   $('action').disabled=true
   status('Подключаемся…')
@@ -458,7 +307,7 @@ async function begin(){
   if(receiving)history.replaceState(null,'',base)
   if(receiving&&!/^[0-9]{2}[2-9A-HJ-NP-Z]{6}$/.test(token))return stop('Неверный код. Попросите новый.')
     try{
-      const {pair}=await import('./pair.js?v=7')
+      const {pair}=await import('./pair.js?v=8')
       session=await pair(endpoint,token,pin=>{
         $('link').value=base+'#'+pin
         $('ticket').hidden=false
@@ -469,11 +318,9 @@ async function begin(){
       if(done)return session.cancel()
       id=session.room
       key=session.key
-      await connect(session)
+      await connect()
     }catch(error){
-      if(chosen||done||ws)return
-      if(session&&phase==='WEBRTC')useRelay('Не удалось согласовать WebRTC.')
-      else report(error)
+      report(error)
     }
 }
 function choose(f){
@@ -512,5 +359,3 @@ if(receiving){
   $('zone').ondragleave=()=>$('zone').classList.remove('over')
   $('zone').ondrop=e=>{e.preventDefault();$('zone').classList.remove('over');choose(e.dataTransfer.files[0])}
 }
-
-
